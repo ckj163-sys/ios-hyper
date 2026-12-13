@@ -31,7 +31,7 @@ index 4d20855..5b7d461 100644
  
  _Entry:
 diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
-index 9b18ddb..2658f92 100644
+index 9b18ddb..e4d7610 100644
 --- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
 +++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
 @@ -22,6 +22,7 @@
@@ -42,6 +42,17 @@ index 9b18ddb..2658f92 100644
  
  //
  // Global Variables
+@@ -104,8 +105,8 @@ PlatformBootManagerAfterConsole ()
+   // Post Setup GOP
+   PostGopSetup (&GopProtocol);
+ 
+-  // Display Boot Logo
+-  Status = DisplayBootGraphic (BG_SYSTEM_LOGO);
++  // (ios-hyper 12-13) no Silicium logo: the phone's boot logo stays until the boot menu draws
++  Status = EFI_SUCCESS;
+   if (EFI_ERROR (Status)) {
+     DEBUG ((EFI_D_ERROR, "%a: Failed to Display Boot Logo! Status = %r\n", __FUNCTION__, Status));
+   }
 @@ -203,6 +204,9 @@ PlatformBootManagerUnableToBoot ()
  {
    EFI_STATUS Status;
@@ -75,7 +86,7 @@ index 2310dc6..9b689ed 100644
  [Pcd]
    gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
 diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
-index 8d586b3..e50fcef 100644
+index 8d586b3..b45bf17 100644
 --- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
 +++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
 @@ -18,6 +18,37 @@
@@ -116,7 +127,19 @@ index 8d586b3..e50fcef 100644
  #ifndef MDEPKG_NDEBUG
  STATIC
  VOID
-@@ -94,6 +125,10 @@ SecMain (VOID)
+@@ -39,8 +70,9 @@ STATIC
+ VOID
+ PrintFirmwareVersion (VOID)
+ {
+-  // Clear Frame Buffer
+-  ClearFrameBuffer ();
++  // (ios-hyper 12-13) the screen is NOT cleared: the phone's own boot logo (left by the bootloader) stays up until
++  // the boot menu draws, instead of ~18 s of black. ClearFrameBuffer() is kept for a board that wants it.
++  (VOID)ClearFrameBuffer;
+ 
+   // Print UEFI Version Message
+   DEBUG ((EFI_D_WARN, "\n"));
+@@ -94,6 +126,10 @@ SecMain (VOID)
  {
    EFI_STATUS Status;
  

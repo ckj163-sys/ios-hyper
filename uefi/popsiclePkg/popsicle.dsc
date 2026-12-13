@@ -66,6 +66,7 @@
   # Simple Frame Buffer
   #
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|1200
+  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferDelay|1000          # (ios-hyper 12-13) 10 ms per debug line was ~18 s of black at boot
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|2608
   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32
 
