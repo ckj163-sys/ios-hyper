@@ -26,7 +26,7 @@ iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle). Read it all once bef
   from Apple's servers (sites such as ipsw.me list Apple's own download links). It must be exactly this one.
 - **Optional, for App Store downloads:** a Mac with Apple silicon, signed in to the App Store with your Apple ID.
 
-## 1. Install the build tools (once)
+## 1. Install the build tools
 
 On Ubuntu (or in WSL's Ubuntu):
 
@@ -54,7 +54,7 @@ git clone https://github.com/MelvinCarroz/ios-hyper.git
 cd ios-hyper
 ```
 
-## 3. Copy your phone's files (read only)
+## 3. Copy your phone's files
 
 Connect the phone in HyperOS with USB debugging on, allow this computer, and let KernelSU/Magisk grant root to "Shell".
 
@@ -107,7 +107,7 @@ area off for Android, so HyperOS starts as before. This takes a while (it writes
 - Undo: `adb shell su -c 'gsi_tool wipe'` (this deletes iOS and its data).
 - This step is new: if anything goes wrong, please report it.
 
-## 6. Put the boot menu and iOS's start on slot b (not active yet)
+## 6. Put the boot menu and iOS on slot B
 
 iOS's start (its kernel and first files, about 85 MB) lives in the phone's second slot, **slot b**, which HyperOS does
 not use. This step writes it there, but leaves the phone starting HyperOS as before. Phone in HyperOS, connected:
@@ -144,8 +144,7 @@ From now on, every time the phone turns on, the menu asks: **HyperOS** (first), 
 
 ## 8. Using iOS
 
-- **App Store: not yet for everyone.** Everything for it is built in (Apple's App Store, ipatool to download, unfairplay to
-  unlock, the installer), but it needs two personal things made with a Mac's help: (1) an Apple ID already signed in
+- **App Store: not yet for everyone.** Everything for it is built in, but it needs two personal things made with a Mac's help: (1) an Apple ID already signed in
   (signing in on the phone itself does not work yet; how the developer's phone got its account is not yet written up),
   and (2) a key file to unlock downloaded apps. For (2), on your own Apple-silicon Mac: build unfairplay there as its README says
   (https://github.com/DrWhax/unfairplay), run `sudo ./unfairplay export-enrollment --output enrollment.snapshot`, copy the
