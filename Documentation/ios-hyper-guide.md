@@ -12,8 +12,9 @@ iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle). Read it all once bef
 - **The phone:** Xiaomi 17 Pro Max (*popsicle*), bootloader unlocked, HyperOS 3 (built and tested on xiaomi.eu
   OS3.0.319.0.WPBCNXM), rooted with **KernelSU** (Magisk should do too), USB debugging on. Free space in HyperOS: as much
   as you want to give iOS (64, 128 or 256 GB) plus about 20 GB.
-- **A computer** with Linux, or Windows with **WSL 2** (Ubuntu 26.04 was used). Disk: about **300 GB free** for the
-  build (it can be deleted afterwards). Memory: 16 GB or more. Time: the first build takes 1-2 hours.
+- **A computer** with Linux, or Windows with **WSL 2** (Ubuntu 26.04 was used). Disk: about **70 GB free** on the
+  computer (the full build measured 48 GB, plus the 10 GB iOS download; it can be deleted afterwards). iOS
+  itself goes on the phone, in the storage area you choose in step 5. Memory: 16 GB or more. Time: the first build takes 1-2 hours.
   - **Windows (WSL 2):** tested; this is how the project is built.
   - **Linux:** the same Ubuntu as in WSL, so it should work the same; not yet tried on a separate Linux computer.
   - **Mac:** not directly: the build needs Linux (apt, theos's Linux toolchain). Run Ubuntu in a virtual machine (UTM,
