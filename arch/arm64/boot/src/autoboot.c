@@ -171,6 +171,13 @@ autoboot_from(const char *name, struct payload_info *pi)
  */
 static const char *menu_slot_part;
 
+/* (ios-hyper 12-13) the run's log into the menu's partition (slot.c menu_keep_log), once iOS is chosen */
+static void
+menu_keep_hook(const char *text, uint64_t len)
+{
+	menu_keep_log(menu_slot_part, text, len);
+}
+
 static void
 menu_to_hyperos(const char *why)
 {
@@ -391,6 +398,7 @@ autoboot(struct payload_info *pi)
 				slot_flags(first, SLOT_SUCCESSFUL, SLOT_UNBOOTABLE);
 				print("ios-hyper: iOS (Volume Up pin %d lows of %d reads)\n", (uint64_t)menu_up_lows, (uint64_t)menu_up_reads);
 				menu_note(first);
+				log_keep_hook = menu_keep_hook;      /* (the loader's log at the jump, the kernel's if it comes back: 93 MiB) */
 			}
 			return 1;
 		}

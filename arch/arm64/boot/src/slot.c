@@ -253,6 +253,55 @@ menu_note(const char *part)
 }
 
 /*
+ * (ios-hyper 12-13) The last run's whole log -- the loader's, then the kernel's if it came back or hung -- in the menu's
+ * partition at 93 MiB, up to the wish block at 95 MiB: "IOSHLOG2", a 32-bit length, the text. popsicle has no logdump
+ * partition, so a crash on a phone other than the developer's left nothing to read. Longer than its 2 MiB: the first
+ * 256 KB (the loader's part, the storage found or not) and the end (where the kernel stopped). Read from HyperOS:
+ *   dd if=/dev/block/by-name/boot_b bs=1M skip=93 count=2 | strings
+ */
+#define MENU_KEEP_OFFSET        (93ULL << 20)
+#define MENU_KEEP_SIZE          (2ULL << 20)
+
+static void
+menu_keep_log(const char *part, const char *text, uint64_t len)
+{
+	/* (the storage service's buffer: idle here -- before the kernel starts, after it came back) */
+	uint8_t *keep = block_buffer;
+	static const char cut[] = "\n[... the middle of the log left out: too long for its 2 MiB ...]\n";
+	const uint64_t room = MENU_KEEP_SIZE - 12, head = 256u << 10;
+	efi_block_io *bio = part != NULL ? partition_named(part) : NULL;
+	uint64_t bs, n;
+
+	if (bio == NULL || text == NULL || !hc_list_is_uefis()) {
+		return;
+	}
+	bs = bio->media->block_size;
+	if (bs == 0 || bs > 4096 || MENU_KEEP_OFFSET % bs || (bio->media->last_block + 1) * bs < MENU_KEEP_OFFSET + MENU_KEEP_SIZE) {
+		return;
+	}
+	_Static_assert(MENU_KEEP_SIZE <= BLOCK_BUFFER_SIZE, "the log's room in the block buffer");
+	memset(keep, 0, MENU_KEEP_SIZE);
+	memcpy(keep, "IOSHLOG2", 8);
+	if (len <= room) {
+		memcpy(keep + 12, text, len);
+		n = len;
+	} else {
+		uint64_t tail = room - head - (sizeof(cut) - 1);
+
+		memcpy(keep + 12, text, head);
+		memcpy(keep + 12 + head, cut, sizeof(cut) - 1);
+		memcpy(keep + 12 + head + sizeof(cut) - 1, text + len - tail, tail);
+		n = room;
+	}
+	*(uint32_t *)(keep + 8) = (uint32_t)n;
+	n = (12 + n + bs - 1) / bs * bs;
+	bio->write_blocks(bio, bio->media->media_id, MENU_KEEP_OFFSET / bs, n, keep);
+	if (bio->flush_blocks != NULL) {
+		bio->flush_blocks(bio);
+	}
+}
+
+/*
  * (12-12, "Restart to iOS" in HyperOS) a one-time wish for the next start, in the menu's partition at 95 MiB (after the
  * note's 32 KB at 92 MiB; boot_b's AVB hash covers only its first ~3 MB, its footer is in the last 64 bytes): a block
  * starting "IOSHNEXTios" = start iOS without the menu. HyperOS's restart-to-ios.sh writes it; the menu erases it
