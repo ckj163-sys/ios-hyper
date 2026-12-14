@@ -80,7 +80,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `dd_seam_keys` | The variants (dd_seam=N; with dd_seam_keys=1 VOLUME DOWN steps to the next, 0..5, at the next frame), all with the left pipe as in 1 but 0 and 5: 0 as before 12-10: each pipe its half alone 1 the left pipe fetches DD_SEAM_MORE columns past the middle (src size and scaler input wider; place, steps sa… |
 | `dpu_probe` | (popsicle, 2026-12-07, direct display step 1) The display pipeline as UEFI left it, read only (boot-arg dpu_probe=0: not read). |
 | `fb_direct` | ---- direct display (popsicle, 2026-12-07, boot-arg fb_direct=1) ------------------------------------------------------- The main screen's two source pipes (VIG0 left half, VIG1 right half, each 600 x 2608 into LM0/LM1 -> DSC -> INTF_1, CTL0) read iOS's frame themselves and scale it with their QSEED… |
-| `fb_hz` | fb_hz (the display driver's, default 120 since this kernel): 120 switches the panel at the start and back to 60 at the run's end; anything else leaves the panel as UEFI left it. |
+| `fb_hz` | stopped the scan-out (0 frames a second, the Apple logo for good, fb_hz=60 the only way round it). |
 | `lowdma` | The packet: the last page of the 32-bit memory the loader keeps (lowdma=, lowdma_mb=: the audio DSP's, not used meanwhile). |
 | `lowdma_mb` | The packet: the last page of the 32-bit memory the loader keeps (lowdma=, lowdma_mb=: the audio DSP's, not used meanwhile). |
 

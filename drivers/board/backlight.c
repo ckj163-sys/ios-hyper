@@ -498,7 +498,8 @@ dcs_send_bytes(const uint8_t *bytes, unsigned count)
  * and ..._60hz_index_00 (Android DT work/dt/popsicle.dts), the same link clock for both (qcom,mdss-dsi-panel-clockrate
  * 0x47680780) and the same transfer time (7.3 ms). The two differ in 0x35 at offset 4 (01 / 00) and 0x6d (02 / 00).
  * Each entry: its length, then its bytes; 0 ends the list. fb_hz (the display driver's, default 120 since this kernel):
- * 120 switches the panel at the start and back to 60 at the run's end; anything else leaves the panel as UEFI left it.
+ * 120 switches the panel at the start and back to 60 at the run's end -- unless it already runs at 100 Hz or more, as
+ * every popsicle panel seen so far does (then nothing is sent); anything else leaves the panel as UEFI left it.
  */
 static const uint8_t panel_hz_120[] = {
 	6, 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00,
@@ -532,7 +533,8 @@ static bool panel_at_120;
 #define POPSICLE_INTF1          0x0998f000u
 static vm_offset_t intf1;
 
-static void
+/* ... and returns the frames a second it counted, 0 when it could not */
+static uint32_t
 panel_intf_say(const char *when, uint32_t ms)
 {
 	uint32_t f0, f1, vsync;
@@ -542,7 +544,7 @@ panel_intf_say(const char *when, uint32_t ms)
 	}
 	if (intf1 == 0 || !dsi_reachable(true)) {
 		say("backlight: panel: interface (%s): not reachable\n", when);
-		return;
+		return 0;
 	}
 	f0 = rd(intf1 + 0x0ac);
 	vsync = rd(intf1 + 0x288);
@@ -551,10 +553,11 @@ panel_intf_say(const char *when, uint32_t ms)
 	    vsync & 0x7ffff, rd(intf1 + 0x28c), rd(intf1 + 0x29c), rd(intf1 + 0x2b4));
 	delay_for_interval(ms, NSEC_PER_MSEC);
 	if (!dsi_reachable(true)) {
-		return;
+		return 0;
 	}
 	f1 = rd(intf1 + 0x0ac);
 	say("backlight: panel: interface (%s): %u frames in %u ms = %u Hz\n", when, f1 - f0, ms, ms ? (f1 - f0) * 1000 / ms : 0);
+	return ms ? (f1 - f0) * 1000 / ms : 0;
 }
 
 /*
@@ -1583,9 +1586,21 @@ hakios_backlight_init(void)
 				dpu_probe();
 			}
 			if (hz == 120 && strcmp(profile.board, "popsicle") == 0 && !profile.video_mode) {
-				panel_intf_say("before 120 Hz", 1000);
-				panel_at_120 = panel_switch(panel_hz_120, "to 120 Hz");
-				panel_intf_say("after 120 Hz", 1000);
+				/*
+				 * (2026-12-14) Both phones' panels already run at 120 Hz as the firmware leaves them: the owner's
+				 * (p2 42 02 0a) counts 121 frames a second before the switch, the tester's (p2 42 0d 0b) 120. On the
+				 * 0d 0b panel the switch -- this table is the 02 0a's, and its own DT sequence did no better --
+				 * stopped the scan-out (0 frames a second, the Apple logo for good, fb_hz=60 the only way round it).
+				 * At 100 or more frames a second already, nothing is sent (nor sent back at the run's end).
+				 */
+				uint32_t before = panel_intf_say("before 120 Hz", 1000);
+
+				if (before >= 100) {
+					say("backlight: panel: already at %u Hz as the firmware left it: no switch sent\n", before);
+				} else {
+					panel_at_120 = panel_switch(panel_hz_120, "to 120 Hz");
+					panel_intf_say("after 120 Hz", 1000);
+				}
 			}
 		}
 	}
