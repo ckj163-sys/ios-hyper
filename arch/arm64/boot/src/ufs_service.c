@@ -360,6 +360,9 @@ block_io2_probe(efi_handle h, efi_block_io *bio)
 /* (popsicle) in src/dsu_write.c, included after this file */
 static int dsu_write(efi_block_io *data, uint64_t offset, const uint8_t *src, uint64_t n);
 
+/* (2026-12-14) when this core last answered a request (CNTVCT): othercore_start.c dozes once it has been quiet a while */
+static uint64_t block_last_at;
+
 static void
 block_poll(void)
 {
@@ -495,4 +498,5 @@ block_poll(void)
 	block_shared.answer.answered = request;
 	clean_dcache((uint64_t)(uintptr_t)&block_shared.answer,
 	    (uint64_t)(uintptr_t)&block_shared.answer + sizeof(block_shared.answer));
+	block_last_at = READ_SYSREG(CNTVCT_EL0);
 }

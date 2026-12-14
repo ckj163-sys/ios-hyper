@@ -260,6 +260,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (loader_untethered) {
 		print("watchdog: untethered -- fed by the kernel's heartbeat, not the host (the PC may be unplugged)\n");
 	}
+	for (const char *c = pi.cmdline; *c; c++) {
+		if (starts_with(c, "core0_doze=0")) {
+			loader_doze = 0;
+			break;
+		}
+	}
 
 	/* Give the kernel the address of our return stub and the checkpoint to stop at. */
 	for (uint64_t *q = (uint64_t *)kern_lo; q < (uint64_t *)kern_hi; q++) {
