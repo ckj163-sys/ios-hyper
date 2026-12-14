@@ -24,7 +24,8 @@ The whole root is 7.9 GB and the kernel on the phone has about 4 GB of RAM for e
     Weather, ...) are put straight into /Applications, where they are system applications like
     the rest: system.files names them where they are in the image, system.manifest where they go
     (userland/build.sh moves the extracted files);
-  - machine-learning models, other languages' localizations, media and GPU shader libraries
+  - machine-learning models, the localizations of languages not asked for (LANGUAGES, below), media and GPU
+    shader libraries
     are left out, and so are a few very big daemons that have nothing to do with the display;
   - /Library (the wallpapers, regional tables) without its sounds;
   - of pictures, what the user interface itself is drawn with: small images, asset catalogs of
@@ -33,6 +34,7 @@ The whole root is 7.9 GB and the kernel on the phone has about 4 GB of RAM for e
     for all languages: they are how CoreFoundation knows which languages a bundle has, and
     without them every string comes out as its key.
 """
+import os
 import re
 import stat
 import sys
@@ -44,7 +46,7 @@ WHOLE = ('usr/libexec/', 'usr/sbin/', 'usr/bin/', 'usr/lib/', 'usr/share/', 'sbi
 # News refuses to start without its own -- "a legal requirement"; nor Health, the plug-ins the Health
 # application and its daemon are made of: both stop with a fatal error when the directory is not there.
 # Of Health only the pictures and films of the activity awards are left out, see SKIP_PREFIX and HEALTH)
-SKIP_SYSTEM_LIBRARY = ('LinguisticData', 'PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
+SKIP_SYSTEM_LIBRARY = ('PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
                        'Assistant', 'AccessibilityBundles',
                        'VideoProcessors', 'ScreenReader', 'Photos', 'NanoPreferenceBundles',
                        'ImagingNetworks', 'ProductDocuments', 'AppPlaceholders',
@@ -125,7 +127,7 @@ BIG_CATALOGS = ('System/Library/PrivateFrameworks/SFSymbols.framework/',
 HEALTH = 'System/Library/Health/'
 # ('Library/Ringtones/' taken again 2026-12-01, 44 MB: the ringtones AND the alarm tones -- Alarm, Radar, Beacon, ... -- are
 # there; without them alarms and calls rang silent. With them ToneLibrary.framework whole: WHOLE_MODELS)
-SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra/',
+SKIP_PREFIX = ('usr/share/firmware/', 'usr/share/mecabra/',
                'usr/standalone/', 'Library/Audio/',
                HEALTH + 'Assets/FitnessUIAssets.bundle/') + \
     tuple(f'System/Library/{name}/' for name in SKIP_SYSTEM_LIBRARY)
@@ -144,7 +146,65 @@ AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
          'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/',
          'System/Library/Audio/UISounds/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
-KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
+# (ios-hyper, 2026-12-14) The languages the image has: LANGUAGES, codes separated by spaces or commas ("en zh ja"), each
+# with every country and script of it (zh: Simplified, Traditional and Hong Kong Chinese, with Cantonese, yue), or "all".
+# Default English and Chinese. English and Base are always kept (the system falls back to them). Of a language: its
+# .lproj directories and strings, its part of the string tables (.loctable), the keyboard's dictionaries and models
+# (LinguisticData/RequiredAssets_LANG.bundle, Chinese pinyin among them) and the word tokenizer (usr/share/tokenizer/LANG).
+# Before, only English was kept (KEEP_LANG): Settings offered no other language and the Chinese keyboards had no dictionary.
+DEFAULT_LANGUAGES = 'en zh'
+LANGUAGE_FAMILY = {'zh': ('zh', 'yue')}
+PLATFORMS = ('iphoneos', 'macos', 'osx', 'visionos', 'xros', 'watchos', 'tvos', 'appletvos')
+LINGUISTIC = 'System/Library/LinguisticData/'
+TOKENIZER = 'usr/share/tokenizer/'
+_kept = []
+
+
+def kept_languages():
+    """the base language codes LANGUAGES asks for (always with en), or None for all"""
+    if not _kept:
+        words = [w for w in re.split(r'[\s,]+', os.environ.get('LANGUAGES', DEFAULT_LANGUAGES)) if w]
+        if 'all' in words:
+            _kept.append(None)
+        else:
+            for w in words:
+                if not re.fullmatch(r'[a-z]{2,3}', w):
+                    sys.exit(f'LANGUAGES: "{w}" is not a language code (two or three small letters: en, zh, ja, ...) '
+                             'nor "all"')
+            _kept.append(frozenset({'en'}.union(*(LANGUAGE_FAMILY.get(w, (w,)) for w in words))))
+    return _kept[0]
+
+
+def language_kept(name):
+    """
+    Whether a language, as an .lproj directory or a .loctable key names it, is kept: "zh_CN", "zh-Hans", "zh_HK~iphone",
+    "en_GB-iphoneos" (other platforms' entries, "-macos", "-visionos", are not), "Base", "English".
+    """
+    kept = kept_languages()
+    lang = name.split('~')[0]
+    parts = lang.split('-')
+    if len(parts) > 1 and parts[-1] in PLATFORMS:
+        if parts[-1] != 'iphoneos':
+            return False
+        lang = '-'.join(parts[:-1])
+    if kept is None or lang in ('Base', 'English'):
+        return True
+    return re.split(r'[-_]', lang)[0] in kept
+
+
+def linguistic_wanted(path):
+    """LinguisticData and the tokenizer: their small top files and scripts' tables, and the kept languages' parts"""
+    if path.startswith(LINGUISTIC):
+        rest = path[len(LINGUISTIC):]
+        top = rest.split('/')[0]
+        bundle = re.fullmatch(r'RequiredAssets_(.+)\.bundle', top)
+        if bundle:
+            return bundle.group(1) == 'root' or language_kept(bundle.group(1))
+        if '/' in rest and re.fullmatch(r'[a-z]{2,3}', top):
+            return language_kept(top)
+        return True
+    rest = path[len(TOKENIZER):]
+    return '/' not in rest or language_kept(rest.split('/')[0])
 
 
 def entries(listing):
@@ -185,8 +245,10 @@ def mode_bits(text):
 
 def wanted_file(path, size):
     lproj = re.search(r'/([^/]+)\.lproj/', path)
-    if lproj and lproj.group(1) not in KEEP_LANG:
+    if lproj and not language_kept(lproj.group(1)):
         return False
+    if path.startswith((LINGUISTIC, TOKENIZER)):
+        return linguistic_wanted(path)
     if path.startswith(AUDIO):
         return not path.startswith(SKIP_AUDIO) and '.espresso.' not in path
     if path.startswith(SKIP_PREFIX):
@@ -248,7 +310,7 @@ def main():
             lproj = re.search(r'/([^/]+)\.lproj$', path)
             keep = '/' not in path or path in ('private/var', 'private/tmp', 'private/etc', 'private/preboot',
                                                'private/xarts', 'private') or \
-                bool(lproj) and lproj.group(1) in KEEP_LANG and \
+                bool(lproj) and language_kept(lproj.group(1)) and \
                 (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX) or
                  path.startswith(AUDIO) and not path.startswith(SKIP_AUDIO))
         if keep:

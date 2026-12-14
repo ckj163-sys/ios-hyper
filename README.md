@@ -1,5 +1,7 @@
 # ios-hyper
 
+English · [中文](README.zh.md)
+
 iOS 27 on the **Xiaomi 17 Pro Max** (*POPSICLE*, Snapdragon 8 Elite Gen 5), next to HyperOS. A boot menu on the
 phone starts either one: HyperOS stays as it is, iOS runs from a storage area of its own.
 

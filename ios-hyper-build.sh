@@ -10,6 +10,8 @@
 #   THEOS=DIR         theos, with sdks/iPhoneOS16.5.sdk (default ~/theos)
 #   IPSW16=FILE       an iOS 16.5 (20F66) iPhone X IPSW already on disk (else Face ID's 4 models come from Apple's server)
 #   BOOT_ARGS_EXTRA   more boot arguments (the line is limited to ~500 characters)
+#   LANGUAGES         iOS's languages (default "en zh": English and Chinese, with the Chinese keyboards); codes such as
+#                     "en zh ja ko", or "all" for every language (about 3 GB more)
 #   STEP=NAME         run from that step on (steps below); ONLY=NAME: that step alone
 #
 # What comes out, in $WORK/out:

@@ -10,7 +10,7 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
           and /usr/bin; the rest of the system is left out
   (default) the files select-system.py chooses (the rules of 16.5's image), applied to iOS 26/27
   --prune the same, smaller for 6 GB of RAM (Documentation/ram-budget.md, scenario B): .loctable string
-          tables cut to English and Base, the heavy apps nothing at boot needs and the poster apps
+          tables cut to the languages kept (LANGUAGES, select-system.py: English and Chinese by default), the heavy apps nothing at boot needs and the poster apps
           left out, and Fonts/AppFonts
   --metal with the system's Metal libraries (.metallib), which select-system.py leaves out, for a boot
           with metal=1: CoreAnimation, Core Image and Metal Performance Shaders read their shaders from
@@ -100,7 +100,6 @@ KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIn
               'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/assets_BLACKPEARL_SPARROW/BlackPearlModelPackage/BlackPearl.mlpackage/Data/com.apple.CoreML/weights/weight.bin',
               'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/assets_BLACKPEARL_SPARROW/BlackPearlTSModelPackage/BlackPearlTS.mlpackage/Data/com.apple.CoreML/weights/weight.bin',
               'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/assets_BLACKPEARL_SPARROW/BlackPearlSenderModelPackage/BlackPearlSender.mlpackage/Data/com.apple.CoreML/weights/weight.bin')
-LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
 # without its kernels' libraries ("metallib not found: default.metallib for identifier
@@ -145,8 +144,21 @@ def trim_emoji():
     os.replace(tmp, path)       # the file in WORK is a hard link to the rootfs: replaced, not written through
 
 
+_sel = []
+
+
+def sel():
+    """select-system.py, the rules of what goes in (wanted_file, language_kept)"""
+    if not _sel:
+        spec = importlib.util.spec_from_file_location('sel', HERE + '/select-system.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _sel.append(module)
+    return _sel[0]
+
+
 def trim_loctable(src, dst):
-    """a .loctable with only the English and Base localizations (and its Loc* keys); False if it is not one"""
+    """a .loctable with only the kept languages and Base (and its Loc* keys); False if it is not one"""
     import plistlib
     try:
         with open(src, 'rb') as f:
@@ -160,11 +172,8 @@ def trim_loctable(src, dst):
     # (2026-11-26) ... or a platform suffix ("en-iphoneos", "en_GB-iphoneos", beside "-macos", "-visionos"): Files' iCloud Drive
     # (CloudDocs' file provider) has its English CFBundleDisplayName ONLY in "en-iphoneos" -- dropped, Files showed the
     # Info.plist's raw "iCloudDrive" (3 of iOS 27.0's 7003 tables, 147 strings). The phone's platform kept, the others left out.
-    def keep(k):
-        lang = k.split('~')[0]
-        base, _, platform = lang.partition('-')
-        return lang in LOCTABLE_KEEP or (base in LOCTABLE_KEEP and platform == 'iphoneos') or k.startswith('Loc')
-    kept = {k: v for k, v in table.items() if keep(k)}
+    # (2026-12-14) which languages: select-system.py language_kept (LANGUAGES)
+    kept = {k: v for k, v in table.items() if k.startswith('Loc') or sel().language_kept(k)}
     with open(dst, 'wb') as f:
         plistlib.dump(kept, f, fmt=plistlib.FMT_BINARY)
     shutil.copystat(src, dst)
@@ -207,9 +216,7 @@ def selection(minimal):
                 if os.path.isfile(full) and not os.path.islink(full):
                     chosen.append((full[len(ROOT) + 1:], full))
         return chosen
-    spec = importlib.util.spec_from_file_location('sel', HERE + '/select-system.py')
-    sel = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sel)
+    rules = sel()
     # A launchd job is not usable without its executable. Framework-hosted daemons and large
     # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
     kept_files = set(KEPT_FILES)
@@ -232,11 +239,11 @@ def selection(minimal):
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
             rel = full[len(ROOT) + 1:]
-            if rel.startswith(sel.STAGED_APPS):
-                rel = 'Applications/' + rel[len(sel.STAGED_APPS):]
+            if rel.startswith(rules.STAGED_APPS):
+                rel = 'Applications/' + rel[len(rules.STAGED_APPS):]
             elif rel.startswith('private/var/'):
                 continue
-            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+            if rules.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)):
                 chosen.append((rel, full))
     for sub, prefix, skip in (('os', 'System/Cryptexes/OS/', ('System/Library/Caches/com.apple.dyld/', 'System/DriverKit/')),
@@ -253,20 +260,20 @@ def selection(minimal):
     return chosen
 
 
-def english_lprojs():
+def kept_lprojs():
     """
-    The English LANGUAGE.lproj directories of the bundles that went in, made where they are missing. Since iOS
+    The LANGUAGE.lproj directories of the kept languages (English and Chinese by default: LANGUAGES) of the bundles that went in, made where they are missing. Since iOS
     16 most bundles keep every language's strings in one .loctable file, and the .lproj directories beside it are
     empty: they are only how CoreFoundation knows which languages the bundle has. A walk of files never meets
     an empty directory, so they were not in the image, and every string of such a bundle came out as its key --
     SpringBoard's low battery alert said LOW_BATT_TITLE, ENABLE_LOW_POWER and CLOSE (select-system.py made
-    them for 16.5's image: KEEP_LANG).
+    them for 16.5's image: KEEP_LANG). The same directories of the other kept languages are how Settings
+    knows it can offer them.
     """
-    keep = ('en', 'Base', 'English', 'en_US', 'en_GB')
     made = 0
     for dp, dn, fns in os.walk(ROOT):
         for name in dn:
-            if not name.endswith('.lproj') or name[:-len('.lproj')] not in keep:
+            if not name.endswith('.lproj') or not sel().language_kept(name[:-len('.lproj')]):
                 continue
             full = os.path.join(dp, name)
             if os.path.islink(full):
@@ -532,6 +539,7 @@ def main():
         sys.exit(__doc__)
     if os.environ.get('WALLPAPER', 'personal') != 'personal':
         wallpaper_identifier(os.environ['WALLPAPER'])               # (a wrong name stops the build here, not after it)
+    sel().kept_languages()                                          # (and so does a wrong LANGUAGES)
     if not os.access(PACSTRIP, os.X_OK):                            # (and so does a missing pacstrip)
         sys.exit(f'mkimage26: no pacstrip at {PACSTRIP} (darwin/userland/env.sh builds it; or PACSTRIP=FILE)')
     if os.path.exists(WORK):
@@ -548,7 +556,7 @@ def main():
         chosen = [(rel, src) for rel, src in chosen if not pruned(rel)]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         stripped = sum(pool.map(place, chosen))
-    lprojs = english_lprojs()
+    lprojs = kept_lprojs()
     # launchd: ours first (stage0), Apple's as launchd.darwin
     os.replace(os.path.join(WORK, 'sbin/launchd'), os.path.join(WORK, 'sbin/launchd.darwin'))
     shutil.copy2(STAGE0, os.path.join(WORK, 'sbin/launchd'))
@@ -678,8 +686,8 @@ def main():
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
     system_extra()
-    print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
-          f'.lproj directories, cache from {CACHE}')
+    print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty .lproj directories '
+          f'(languages: {" ".join(sorted(sel().kept_languages() or ["all"]))}), cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
         if not METAL:

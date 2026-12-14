@@ -154,6 +154,11 @@ From now on, every time the phone turns on, the menu asks: **HyperOS** (first), 
   `ios-hyper.conf` (Apple's storefront number of your Apple ID's country).
 - **Your own wallpaper:** `WALLPAPER_IMAGE=/path/to/picture.png` in `ios-hyper.conf`; or one of Apple's colour stripes:
   `WALLPAPER=yellow` (green, yellow, orange, red, purple, blue, black). Without either, the yellow stripes.
+- **Languages:** iOS comes in English and Chinese (Simplified, Traditional and Hong Kong, with the Chinese keyboards);
+  choose in Settings > General > Language & Region. For other languages put their codes in `ios-hyper.conf`, for example
+  `LANGUAGES="en zh ja ko"`, or `LANGUAGES=all` for every language (about 3 GB more). Then build the system again
+  (`STEP=system ./ios-hyper-build.sh`) and put it on the phone again: `adb shell su -c 'gsi_tool wipe'` (this deletes
+  iOS and its data), then step 5.
 - **Tweaks:** Sileo is installed; tweaks for iOS 27 (rootless, arm64e) work.
 - **From HyperOS straight to iOS:** `su -c sh /data/adb/ios-hyper/restart-to-ios.sh` (in a terminal app on the phone, or
   through adb) restarts into iOS once, without the menu.
