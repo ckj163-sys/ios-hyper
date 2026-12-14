@@ -44,6 +44,7 @@
 #define SCMI_PERF_LIMITS_GET    0x6
 #define SCMI_PERF_LEVEL_SET     0x7
 #define SCMI_PERF_LEVEL_GET     0x8
+#define SCMI_PERF_DESCRIBE_FASTCHANNEL 0xb
 #define SCMI_DOMAINS_MAX  4
 #define SCMI_LEVELS_MAX   40
 #define SCMI_PRIME_KHZ    2900000               /* (scmi_perf=2) the prime cores' most */
@@ -75,6 +76,20 @@ static unsigned scmi_domains;                   /* domains with their level, lim
 static unsigned scmi_handed;                    /* of those, the ones thermal=2 may set: scmi_perf=2's, once raised */
 static uint32_t scmi_found[SCMI_DOMAINS_MAX], scmi_top[SCMI_DOMAINS_MAX], scmi_now[SCMI_DOMAINS_MAX];
 static uint32_t scmi_floor[SCMI_DOMAINS_MAX];   /* the level found, or the firmware's lowest if that is higher */
+/*
+ * (2026-12-14, heat) The prime cores' firmware answers LEVEL_SET with 0 and stays at level 28 (4.6 GHz) whatever is asked: the
+ * governor's own line says "at level 1 (883200 kHz; the firmware says 28)", cputop measures 4363 MHz on a still screen, and
+ * the two cores are where the 94-100 C peaks are. SCMI's other way to ask, the one Linux's scmi-cpufreq takes when a domain
+ * has them (attributes bit 27, set on both domains here): a fast channel, a word in the firmware's memory the level is
+ * written into (PERFORMANCE_DESCRIBE_FASTCHANNEL: its address, size and doorbell). Described for every domain that has
+ * them, and used for the level of the prime cores' (scmi_fc=0: never; scmi_fc=2: every domain's).
+ */
+static volatile uint32_t *scmi_fc_level[SCMI_DOMAINS_MAX];     /* LEVEL_SET's fast channel, mapped; NULL: none */
+static volatile uint8_t *scmi_fc_bell[SCMI_DOMAINS_MAX];       /* its doorbell, mapped; NULL: none */
+static uint64_t scmi_fc_bell_set[SCMI_DOMAINS_MAX], scmi_fc_bell_keep[SCMI_DOMAINS_MAX];
+static uint32_t scmi_fc_bell_width[SCMI_DOMAINS_MAX];          /* 1, 2, 4 or 8 bytes */
+static uint32_t scmi_fc_mode = 1;
+static unsigned scmi_fc_said;
 /* (scmi_raw=1) the domains of levels not indexed that are raised to the top of their limits: which, as found, the top, now */
 static unsigned scmi_raw_count;
 static uint32_t scmi_raw_domain[SCMI_DOMAINS_MAX], scmi_raw_found[SCMI_DOMAINS_MAX], scmi_raw_top[SCMI_DOMAINS_MAX];
@@ -197,6 +212,73 @@ scmi_levels(uint32_t domain)
 
 static void scmi_govern_start(void);
 
+/*
+ * LEVEL_SET's fast channel for the domain (PERFORMANCE_DESCRIBE_FASTCHANNEL, SCMI 3.x: attributes -- bit 0 a doorbell,
+ * bits 2:1 its width --, the rate limit, the channel's address and size, the doorbell's address, set and preserve masks),
+ * mapped if it is a 4-byte channel at a sane address. Only described and mapped here: written by scmi_set().
+ */
+static void
+scmi_fastchannel(uint32_t domain)
+{
+	uint32_t in[2] = { domain, SCMI_PERF_LEVEL_SET }, a[11] = { 0 };
+	uint64_t addr, bell, page;
+	unsigned words = 0;
+	int status;
+
+	(void)PE_parse_boot_argn("scmi_fc", &scmi_fc_mode, sizeof(scmi_fc_mode));
+	status = scmi_query(SCMI_PERF_DESCRIBE_FASTCHANNEL, in, 2, a, 11, &words);
+	addr = (uint64_t)a[3] << 32 | a[2];
+	bell = (uint64_t)a[6] << 32 | a[5];
+	hakios_say("scmi-perf: domain %u: LEVEL_SET fast channel: status %d, %u words: attributes %#x, rate limit %u us, at %#llx, "
+	    "%u bytes, doorbell %#llx set %#llx keep %#llx\n", domain, status, words, a[0], a[1], addr, a[4], bell,
+	    (uint64_t)a[8] << 32 | a[7], (uint64_t)a[10] << 32 | a[9]);
+	if (status != 0 || words < 5 || a[4] != 4 || addr == 0 || (addr & 3) || addr >> 40 != 0 || scmi_fc_mode == 0) {
+		return;
+	}
+	page = addr & ~(uint64_t)PAGE_MASK;
+	scmi_fc_level[domain] = (volatile uint32_t *)(ml_io_map(page, PAGE_SIZE) + (addr - page));
+	if ((a[0] & 1) && words >= 11 && bell != 0 && bell >> 40 == 0) {
+		uint64_t bpage = bell & ~(uint64_t)PAGE_MASK;
+
+		scmi_fc_bell_width[domain] = 1u << ((a[0] >> 1) & 3);
+		scmi_fc_bell_set[domain] = (uint64_t)a[8] << 32 | a[7];
+		scmi_fc_bell_keep[domain] = (uint64_t)a[10] << 32 | a[9];
+		scmi_fc_bell[domain] = (volatile uint8_t *)(ml_io_map(bpage, PAGE_SIZE) + (bell - bpage));
+	}
+	hakios_say("scmi-perf: domain %u: its fast channel mapped (reads %u now)%s\n", domain, *scmi_fc_level[domain],
+	    scmi_fc_bell[domain] != NULL ? ", with a doorbell" : "");
+}
+
+/* the level into the domain's fast channel, and its doorbell rung; false when it has none (or it is not to be used) */
+static bool
+scmi_fc_write(unsigned domain, uint32_t level)
+{
+	volatile uint8_t *b = scmi_fc_bell[domain];
+
+	if (domain >= SCMI_DOMAINS_MAX || scmi_fc_level[domain] == NULL ||
+	    (scmi_fc_mode != 2 && domain != scmi_domains - 1)) {
+		return false;
+	}
+	*scmi_fc_level[domain] = level;
+	hakios_barrier();
+	if (b != NULL) {
+		uint64_t keep = scmi_fc_bell_keep[domain], set = scmi_fc_bell_set[domain];
+
+		switch (scmi_fc_bell_width[domain]) {
+		case 1: *b = (uint8_t)((*b & keep) | set); break;
+		case 2: *(volatile uint16_t *)b = (uint16_t)((*(volatile uint16_t *)b & keep) | set); break;
+		case 4: *(volatile uint32_t *)b = (uint32_t)((*(volatile uint32_t *)b & keep) | set); break;
+		default: *(volatile uint64_t *)b = (*(volatile uint64_t *)b & keep) | set; break;
+		}
+	}
+	if (scmi_fc_said < 6) {
+		scmi_fc_said++;
+		hakios_say("scmi-perf: domain %u: level %u written into its fast channel (it reads %u)\n", domain, level,
+		    *scmi_fc_level[domain]);
+	}
+	return true;
+}
+
 void
 hakios_scmi_perf_init(void)
 {
@@ -252,6 +334,9 @@ hakios_scmi_perf_init(void)
 		}
 		if (indexed && domain < SCMI_DOMAINS_MAX) {
 			(void)scmi_levels(domain);
+		}
+		if (domain < SCMI_DOMAINS_MAX && (attr[0] >> 27) & 1) {
+			scmi_fastchannel(domain);
 		}
 		/* (scmi_raw=1 with scmi_perf=3) levels not indexed: the top of its limits is asked for below, as it is */
 		if (raw != 0 && enabled >= 3 && !indexed && have_level && have_limits && limits[0] > level &&
@@ -399,6 +484,10 @@ hakios_scmi_perf_quiesce(void)
 			continue;
 		}
 		status = scmi_query(SCMI_PERF_LEVEL_SET, in, 2, NULL, 0, &words);
+		/* (12-14) and through the fast channel, for the domain whose level goes that way */
+		if (scmi_fc_write(domain, scmi_found[domain]) && status != 0) {
+			status = 0;
+		}
 		if (status == 0) {
 			scmi_now[domain] = scmi_found[domain];
 		}
@@ -430,6 +519,17 @@ hakios_scmi_perf_quiesce(void)
 #define GOV_LOOK_MS     20
 #define GOV_DOWN_LOOKS  5
 #define GOV_LEAST_KHZ   1000000
+/*
+ * (2026-12-14, owner: "whatever you want as long as it does not hinder performance") with the prime cores' level taken
+ * through the fast channel, their range is ~2 GHz (still, they wait for a burst there, not at 1 GHz) up to their top, as
+ * fast as the firmware's own 4.4 GHz was: nothing slower under load than before, only idle cooler. The main cores (the
+ * level UEFI left, 1.67 GHz, their floor since 12-07) go down to ~1.2 GHz when still. Both still jump to their most at
+ * once (SCMI_MAIN_JUMP / 90 % busy) and come down only after GOV_DOWN_LOOKS quiet looks. Boot-args scmi_prime_least=KHZ,
+ * scmi_main_least=KHZ (0: the floor as before).
+ */
+#define GOV_PRIME_LEAST_KHZ     1977600
+#define GOV_MAIN_LEAST_KHZ      1200000
+static uint32_t gov_prime_least_khz = GOV_PRIME_LEAST_KHZ, gov_main_least_khz = GOV_MAIN_LEAST_KHZ;
 #define GOV_FAILURES    5
 
 extern uint64_t hakios_cpu_idle_mach(int cpu);
@@ -484,8 +584,11 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 	const unsigned d = (unsigned)(uintptr_t)argument;
 	const bool prime = d == scmi_domains - 1;
 	/* the prime cores: 1 GHz..SCMI_PRIME_KHZ, to the top at 90 % busy; the others (12-07): the level found..scmi_main_khz, at 60 % */
-	const uint32_t most_khz = prime ? SCMI_PRIME_KHZ : scmi_main_khz, jump = prime ? 90 : SCMI_MAIN_JUMP;
-	const uint32_t least_khz = prime ? GOV_LEAST_KHZ : scmi_khz[d][scmi_floor[d]];
+	const bool fc = scmi_fc_level[d] != NULL && (scmi_fc_mode == 2 || prime);
+	const uint32_t most_khz = prime ? (fc ? scmi_khz[d][scmi_top[d]] : SCMI_PRIME_KHZ) : scmi_main_khz;
+	const uint32_t jump = prime ? 90 : SCMI_MAIN_JUMP;
+	const uint32_t least_khz = prime ? (fc && gov_prime_least_khz ? gov_prime_least_khz : GOV_LEAST_KHZ) :
+	    scmi_khz[d][scmi_floor[d]];
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_was[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ns;
 	uint32_t at = scmi_found[d], down = 0, down_most = 0, sets = 0, failures = 0, looks = 0, low = UINT32_MAX, high = 0;
@@ -604,6 +707,8 @@ scmi_govern_start(void)
 	(void)PE_parse_boot_argn("scmi_main", &main_khz, sizeof(main_khz));
 	scmi_main_khz = main_khz == 1 ? SCMI_MAIN_KHZ : main_khz;
 	(void)PE_parse_boot_argn("scmi_prime_max", &scmi_prime_limit_khz, sizeof(scmi_prime_limit_khz));
+	(void)PE_parse_boot_argn("scmi_prime_least", &gov_prime_least_khz, sizeof(gov_prime_least_khz));
+	(void)PE_parse_boot_argn("scmi_main_least", &gov_main_least_khz, sizeof(gov_main_least_khz));
 	{
 		extern uint64_t hakios_fast_cores(void);
 		extern uint32_t hakios_fast_cores_pri(void);
@@ -622,6 +727,18 @@ scmi_govern_start(void)
 			/* (12-07) up from the level found, never below it: the floor is where UEFI left it, the top the firmware's */
 			scmi_floor[d] = scmi_found[d];
 			scmi_top[d] = scmi_limit_top[d];
+			/* (12-14) down to ~gov_main_least_khz when still (scmi_main_least=0: the level found, as before) */
+			if (gov_main_least_khz != 0) {
+				for (uint32_t i = scmi_limit_floor[d]; i < scmi_found[d] && i < SCMI_LEVELS_MAX; i++) {
+					if (scmi_khz[d][i] != 0 && scmi_khz[d][i] <= gov_main_least_khz) {
+						scmi_floor[d] = i;
+					}
+				}
+			}
+		} else if (scmi_fc_level[d] != NULL) {
+			/* (12-14) the fast channel governs: its whole range, and no ceiling as a limit (the guard's steps lower it) */
+			scmi_top[d] = scmi_limit_top[d];
+			scmi_prime_limit_khz = 0;
 		}
 		known = 0;
 		for (unsigned i = 0; i < SCMI_LEVELS_MAX && i <= scmi_top[d]; i++) {
@@ -685,6 +802,9 @@ scmi_set(unsigned domain, uint32_t level)
 	 */
 	scmi_now[domain] = UINT32_MAX;
 	status = scmi_query(SCMI_PERF_LEVEL_SET, in, 2, NULL, 0, &words);
+	if (scmi_fc_write(domain, level) && status != 0) {
+		status = 0;             /* (the fast channel took it: the message is the old way, which this domain ignores) */
+	}
 	if (status == 0) {
 		scmi_now[domain] = level;
 	} else if (status >= -100) {
