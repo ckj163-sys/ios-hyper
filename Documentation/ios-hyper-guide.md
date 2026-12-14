@@ -9,9 +9,12 @@ iOS 27 next to HyperOS on the Xiaomi 17 Pro Max (popsicle). Read it all once bef
 
 - **Only this phone:** the Xiaomi 17 Pro Max (*popsicle*). Not the Xiaomi 17, 17 Pro or 17 Ultra: they have other
   screens, cameras and firmware, and the scripts refuse them. A port to one of them would need its own device package.
-- **The phone:** Xiaomi 17 Pro Max (*popsicle*), bootloader unlocked, HyperOS 3 (built and tested on xiaomi.eu
-  OS3.0.319.0.WPBCNXM), rooted with **KernelSU** (Magisk should do too), USB debugging on. Free space in HyperOS: as much
-  as you want to give iOS (64, 128 or 256 GB) plus about 20 GB.
+- **The phone:** Xiaomi 17 Pro Max (*popsicle*), bootloader unlocked, any HyperOS version (the build takes what depends
+  on it from your own phone in step 3), rooted with **KernelSU** (Magisk should do too), USB debugging on. Free space in
+  HyperOS: as much as you want to give iOS (64, 128 or 256 GB) plus about 20 GB.
+- **HyperOS running from slot a.** The boot menu goes into slot b, so HyperOS must run from slot a. Check with
+  `adb shell getprop ro.boot.slot_suffix`: it should print `_a`. Right after a system update it may print `_b` (an update
+  installs into the other slot and switches to it); the setup in step 6 then stops and changes nothing.
 - **A computer** with Linux, or Windows with **WSL 2** (Ubuntu 26.04 was used). Disk: about **80 GB free** on the
   computer (measured: ~31 GB the unpacked iOS, ~12 GB the outside projects, ~5 GB the results, ~10 GB the iOS
   download, ~7 GB the tools). Afterwards `build/ios-hyper/ios27` and the download can be deleted (~40 GB back; on
@@ -172,6 +175,11 @@ button while the cable is in shows this dark screen first; press **Power** once 
 
 A HyperOS system update writes into the other slot, and that is the menu's slot b. Updating with the menu installed has
 not been tried: before an update, go back to plain HyperOS (section 10, "the menu only"), update, then do steps 6 and 7 again.
+
+After an update HyperOS usually runs from **slot b** (`adb shell getprop ro.boot.slot_suffix` prints `_b`), and the setup
+in step 6 needs it in slot a: it stops and changes nothing. Making the menu go into whichever slot HyperOS is not using is
+planned; until then, a phone whose HyperOS runs from slot b cannot take the menu yet. This is about the slot, not about the
+HyperOS version.
 
 ## 10. Back to plain HyperOS
 
