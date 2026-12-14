@@ -434,7 +434,22 @@ smem_peek(uint64_t offset, void *to, uint32_t size)
 	if (offset + size > SMEM_SIZE) {
 		return false;
 	}
-	for (uint32_t i = 0; i < size; i++) {
+	/*
+	 * (2026-12-14, heat) four bytes a load where both sides are aligned: the shared memory is mapped uncached, every load is
+	 * a trip to the DRAM, and the link's thread read the DSP's 340-byte SMP2P item a byte at a time up to a thousand times a
+	 * second -- ~50 us a look, 1.3-1.6 s of CPU in 30 (cputop: link_thread, the top of kernel_task). Same bytes, a quarter
+	 * of the loads; the rest a byte at a time as before.
+	 */
+	uint32_t i = 0;
+
+	if (((offset | (uintptr_t)to) & 3) == 0) {
+		for (; i + 4 <= size; i += 4) {
+			uint32_t word = *(const volatile uint32_t *)(const volatile void *)(smem + offset + i);
+
+			memcpy((uint8_t *)to + i, &word, sizeof(word));
+		}
+	}
+	for (; i < size; i++) {
 		((uint8_t *)to)[i] = smem[offset + i];
 	}
 	return true;
@@ -3298,8 +3313,19 @@ glink_peek(void *to, uint32_t offset, uint32_t count)
 {
 	uint32_t at = (smem_word(glink.descriptor + GLINK_THEIR_TAIL) + offset) % glink.theirs_size;
 
-	for (uint32_t i = 0; i < count; i++) {
-		((uint8_t *)to)[i] = smem[glink.theirs + (at + i) % glink.theirs_size];
+	/* (2026-12-14, heat) four bytes a load where aligned and not across the ring's end (see smem_peek()) */
+	for (uint32_t i = 0; i < count;) {
+		uint32_t pos = (at + i) % glink.theirs_size;
+
+		if (((glink.theirs + pos) & 3) == 0 && count - i >= 4 && pos + 4 <= glink.theirs_size) {
+			uint32_t word = *(const volatile uint32_t *)(const volatile void *)(smem + glink.theirs + pos);
+
+			memcpy((uint8_t *)to + i, &word, sizeof(word));
+			i += 4;
+		} else {
+			((uint8_t *)to)[i] = smem[glink.theirs + pos];
+			i++;
+		}
 	}
 }
 
