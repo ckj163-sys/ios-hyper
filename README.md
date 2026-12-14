@@ -62,14 +62,16 @@ Each item has been checked on the developer's phone.
 
 ## Games
 
-iOS games draw with Metal or with OpenGL ES. On this phone both end up on the Adreno 840 through Mesa's Turnip
-(Vulkan): Metal through metal2vulkan, OpenGL ES through zink. All four games below run smoothly at their default frame
-rate.
+iOS games draw with Metal or with OpenGL ES. On this phone both end up on the Adreno 840 through Mesa's Turnip. All four games below run smoothly at their default frame rates. Several other games were tested and run flawlessly as well, including PUBG Mobile, Hungry Shark Evolution, Roblox, Angry Birds and Subway Surfers.
+
+WARNING: Delta Force suspended my account instantly due to the unusual environment and their strict anti-cheat during testing.
 
 | **Geometry Dash** · OpenGL ES | **Minecraft** · OpenGL ES |
 |---|---|
 | <img src="Documentation/screenshots/games/geometry-dash.jpg" width="420" alt="Geometry Dash"> | <img src="Documentation/screenshots/games/minecraft.jpg" width="420" alt="Minecraft"> |
+
 | **Genshin Impact** · Metal | **Call of Duty: Mobile** · Metal |
+|---|---|
 | <img src="Documentation/screenshots/games/genshin-impact.jpg" width="420" alt="Genshin Impact"> | <img src="Documentation/screenshots/games/call-of-duty.jpg" width="420" alt="Call of Duty: Mobile"> |
 
 ## Not yet
