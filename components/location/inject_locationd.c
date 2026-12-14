@@ -493,6 +493,89 @@ watch_cpu(void *unused)
 	return NULL;
 }
 
+/*
+ * (2026-12-14) The held main queue, looked at every QUEUE_LOOK_SECONDS: an app that asks locationd anything as it starts
+ * (Bilibili: CLClientGetAuthorizationStatus... from its launch, synchronously, on its main thread) waits with it, and the
+ * watchdog ends such an app after ~20 s -- the 60 s of the CPU watch above came too late (owner's phone 12-14: Bilibili
+ * killed twice, 0x8badf00d, never past its splash screen). Ended here once the main queue has not run a block for
+ * QUEUE_HELD_TO_END looks in a row AND the main thread took no CPU meanwhile (the fan-in deadlock's signature: it waits;
+ * a main queue merely busy -- locationd's own start-up -- has its thread working). launchd starts locationd again on the
+ * next client's message, and the waiting clients get their answer (an error) at once.
+ */
+#define QUEUE_LOOK_SECONDS      4
+#define QUEUE_HELD_TO_END       2       /* looks in a row: ~8 s */
+#define QUEUE_IDLE_US           50000   /* the main thread's CPU over those looks under this: it waits, it does not work */
+
+static volatile int queue_look_ran;
+
+static void
+queue_look_answers(void *context)
+{
+	(void)context;
+	queue_look_ran = 1;
+}
+
+static uint64_t
+thread_cpu_us(thread_act_t thread)
+{
+	thread_basic_info_data_t basic;
+	mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+
+	if (thread == MACH_PORT_NULL || thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&basic, &count) != KERN_SUCCESS) {
+		return UINT64_MAX;
+	}
+	return (uint64_t)(basic.user_time.seconds + basic.system_time.seconds) * 1000000 +
+	    (uint64_t)(basic.user_time.microseconds + basic.system_time.microseconds);
+}
+
+static void *
+watch_queue(void *unused)
+{
+	int held = 0;
+	bool answered_once = false;     /* (judged only once the main queue has run a block: never its start-up) */
+	uint64_t cpu_at_first = 0;
+
+	(void)unused;
+	pthread_setname_np("hakios.queuewatch");
+	say("locationd: main queue watch: every %d s; held %d looks in a row with its thread idle ends locationd\n",
+	    QUEUE_LOOK_SECONDS, QUEUE_HELD_TO_END);
+	queue_look_ran = 0;
+	dispatch_async_f(dispatch_get_main_queue(), NULL, queue_look_answers);
+	for (;;) {
+		sleep(QUEUE_LOOK_SECONDS);
+		if (queue_look_ran) {
+			answered_once = true;
+			held = 0;
+			queue_look_ran = 0;
+			dispatch_async_f(dispatch_get_main_queue(), NULL, queue_look_answers);
+			continue;
+		}
+		/* (the block sent is still waiting: no other is sent) */
+		if (!answered_once) {
+			continue;
+		}
+		if (held++ == 0) {
+			cpu_at_first = thread_cpu_us(main_thread);
+			continue;
+		}
+		if (held >= QUEUE_HELD_TO_END) {
+			uint64_t now = thread_cpu_us(main_thread);
+
+			if (now != UINT64_MAX && cpu_at_first != UINT64_MAX && now - cpu_at_first < QUEUE_IDLE_US) {
+				say("locationd: main queue held for %d s, its thread idle (%llu us of CPU): it ends here (_exit 0); launchd "
+				    "starts it again on the next client's message\n", held * QUEUE_LOOK_SECONDS,
+				    (unsigned long long)(now - cpu_at_first));
+				tell_thread("held main, ending", main_thread, 0);
+				_exit(0);
+			}
+			/* (busy, not waiting: looked at again from here) */
+			held = 1;
+			cpu_at_first = now;
+		}
+	}
+	return NULL;
+}
+
 static void
 start_cpu_watch(void)
 {
@@ -504,6 +587,9 @@ start_cpu_watch(void)
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 	if (pthread_create(&thread, &attr, watch_cpu, NULL) != 0) {
 		say("locationd: CPU watch not started: %s\n", strerror(errno));
+	}
+	if (pthread_create(&thread, &attr, watch_queue, NULL) != 0) {
+		say("locationd: main queue watch not started: %s\n", strerror(errno));
 	}
 	pthread_attr_destroy(&attr);
 }
