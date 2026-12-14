@@ -942,8 +942,9 @@ hakios_dd_seam_key(void)
 		return;
 	}
 	/* (seam2 boot 12-10: variant 2, the right pipe's pixel extension, stopped the display taking flushes for good, and
-	 * nothing after it brought it back: 2 and 3 are skipped) 1 -> 4 -> 5 -> 0 -> 1 */
-	dd_variant = dd_variant == 1 ? 4 : dd_variant == 4 ? 5 : dd_variant == 5 ? 0 : 1;
+	 * nothing after it brought it back: 2 and 3 are skipped) 1 -> 4 -> 6 -> 7 -> 8 -> 9 -> 5 -> 0 -> 1 */
+	dd_variant = dd_variant == 1 ? 4 : dd_variant == 4 ? 6 : dd_variant >= 6 && dd_variant < 9 ? dd_variant + 1 :
+	    dd_variant == 9 ? 5 : dd_variant == 5 ? 0 : 1;
 	say("dd: the middle: variant %u now (volume down)\n", dd_variant);
 }
 
@@ -979,11 +980,17 @@ hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t str
 	 *   4  1 + the right pipe's source rectangle DD_SEAM_MORE columns further left (wider by as many), preload as many more
 	 *   5  no direct display: the CPU's copy into UEFI's framebuffer (pipes unscaled): is the line in the display's scaling
 	 *      at all?
+	 *   6-9 (2026-12-14) 4 + the right pipe's horizontal start phase moved by +1/8, +1/4, -1/8, -1/4 of a source column
+	 *      (the scaler's phase init, 21 fraction bits; a negative one as a column less of preload and 1 - the fraction).
+	 *      The owner's eyes on 12-14: 1 a line, 4 "almost gone, very thin", 5 gone -- the line is the scaling's, and what
+	 *      is left after 4 is a fraction of a column between the halves' grids. Then 6 better than 4, and 7, 8 and 9 the
+	 *      best, alike ("almost gone"): 7 is the default since (the right half started a quarter of a column on, its
+	 *      preload as 4's). What is left is not the phase: the scaler's edge (pixel extension) is the next suspect.
 	 */
 	if (dd_variant == ~0u) {
-		dd_variant = 1;
+		dd_variant = 7;         /* (2026-12-14: was 1) */
 		(void)PE_parse_boot_argn("dd_seam", &dd_variant, sizeof(dd_variant));
-		dd_variant = dd_variant > 5 || dd_variant == 2 || dd_variant == 3 ? 1 : dd_variant;     /* (2, 3: they hang it) */
+		dd_variant = dd_variant > 9 || dd_variant == 2 || dd_variant == 3 ? 7 : dd_variant;     /* (2, 3: they hang it) */
 		say("dd: the middle: variant %u (dd_seam; dd_seam_keys=1: volume down steps)\n", dd_variant);
 	}
 	const uint32_t seam = dd_variant;
@@ -1007,6 +1014,7 @@ hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t str
 		uint32_t input = half;                          /* the scaler's input columns */
 		uint32_t ext = 0;                               /* SW_PIX_EXT_LR */
 		uint32_t preload_x = 4;                         /* Linux's default */
+		uint32_t phase_x = 0;                           /* the start phase, 21 fraction bits (12-14: variants 6-9) */
 		const bool room = half >= DD_SEAM_MORE && half + DD_SEAM_MORE <= width;
 
 		if (p == 0 && seam >= 1 && room) {
@@ -1017,10 +1025,17 @@ hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t str
 			input = half + DD_SEAM_MORE;
 			preload_x += seam == 2 ? DD_SEAM_MORE : 0;
 		}
-		if (p == 1 && seam == 4 && room) {
+		if (p == 1 && (seam == 4 || seam >= 6) && room) {
 			x = half - DD_SEAM_MORE;
 			fetch = input = half + DD_SEAM_MORE;
 			preload_x += DD_SEAM_MORE;
+			/* (12-14) 6 +1/8, 7 +1/4, 8 -1/8, 9 -1/4 of a source column */
+			if (seam == 6 || seam == 7) {
+				phase_x = (1u << 21) / (seam == 6 ? 8 : 4);
+			} else if (seam == 8 || seam == 9) {
+				preload_x -= 1;
+				phase_x = (1u << 21) - (1u << 21) / (seam == 8 ? 8 : 4);
+			}
 		}
 		wr(rec + 0x10, height << 16 | width);           /* the whole image */
 		wr(rec + 0x14, height << 16 | fetch);           /* this pipe's half of it ... */
@@ -1030,9 +1045,9 @@ hakios_dd_show(const void *pixels, uint32_t width, uint32_t height, uint32_t str
 		wr(rec + 0x4c, (uint32_t)iova);
 		wr(rec + 0x5c, stride);
 		/* ... scaled to its 600 x 2608 (out size and place as UEFI left them): bilinear, no tables needed */
-		wr(sc + 0x90, 0);
+		wr(sc + 0x90, phase_x & 0x1fffff);              /* phase init: Y (RGB) horizontal, vertical, UV horizontal, vertical */
 		wr(sc + 0x94, 0);
-		wr(sc + 0x98, 0);
+		wr(sc + 0x98, phase_x & 0x1fffff);
 		wr(sc + 0x9c, 0);
 		wr(sc + 0x10, step_h);
 		wr(sc + 0x14, step_v);
