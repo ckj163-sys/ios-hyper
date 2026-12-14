@@ -78,7 +78,7 @@ Metal 经由 metal2vulkan，OpenGL ES 经由 zink。以下四款游戏都能以�
 - Siri 和 Apple 智能。
 - iOS 运行时通过 USB 连接电脑。
 - 电池电量百分比是根据电池电压估算的（充电状态和数据线插拔显示正确）。
-- 气压高度计、计步器、NFC 读卡器。
+- 计步器、NFC 读卡器。
 - 隔空投送、CarPlay
 - 触控 ID
 - 双卡

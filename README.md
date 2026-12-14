@@ -79,7 +79,7 @@ WARNING: Delta Force suspended my account instantly due to the unusual environme
 - Siri and Apple Intelligence.
 - USB to a computer while iOS runs.
 - The battery percentage is an estimate from the battery's voltage (charging and the cable are shown correctly).
-- Altimeter, Pedometer, NFC reader.
+- Pedometer (step counting), NFC reader.
 - AirDrop, CarPlay, Touch ID
 - Dual SIM support
 
