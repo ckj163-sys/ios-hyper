@@ -27,7 +27,6 @@ buttons_driver_test
 adreno_driver_test
 cell_driver_test
 mpss_driver_test
-nas_test
 scmi_perf_test
 apple80211_test
 ufs_driver_test

@@ -15,9 +15,114 @@ le16(const uint8_t *p)
 }
 
 /*
+ * (2026-12-14) Names in UCS-2 / UTF-16 little-endian, as a modem gives them in Chinese, Korean, Russian ... (the tester's
+ * phone on China Mobile: "2d 4e fd 56 fb 79 a8 52" = 中国移动, which came out "-N?V?y?R"; his pull request #1 found it).
+ * Out as UTF-8 -- what kern.hakios.cellular_operator is read as (cellular.m, sb_cellular.c) -- cut at a whole character.
+ */
+
+/* a character fit to show: not a control (C0, DEL, C1), a surrogate, a noncharacter, private use or a direction mark */
+static bool
+name_shown(uint32_t cp)
+{
+	return cp >= 0x20 && !(cp >= 0x7f && cp <= 0x9f) && !(cp >= 0xd800 && cp <= 0xdfff) && !(cp >= 0xe000 && cp <= 0xf8ff) &&
+	    !(cp >= 0x200b && cp <= 0x200f) && !(cp >= 0x2028 && cp <= 0x202e) && !(cp >= 0x2060 && cp <= 0x206f) &&
+	    !(cp >= 0xfdd0 && cp <= 0xfdef) && (cp & 0xfffe) != 0xfffe && cp <= 0x10ffff;
+}
+
+/* a character a network's name is made of: the scripts networks name themselves in (to tell UTF-16 from bytes, below) */
+static bool
+name_script(uint32_t cp)
+{
+	return (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0x24f) || (cp >= 0x370 && cp <= 0x52f) ||
+	    (cp >= 0x590 && cp <= 0x6ff) || (cp >= 0xe00 && cp <= 0xe7f) || (cp >= 0x1100 && cp <= 0x11ff) ||
+	    (cp >= 0x2010 && cp <= 0x2027) || (cp >= 0x3000 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x4dbf) ||
+	    (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xff01 && cp <= 0xff5e) ||
+	    (cp >= 0xff61 && cp <= 0xff9f) || (cp >= 0x20000 && cp <= 0x2fa1f);
+}
+
+/* the next character of UTF-16LE `s` (n bytes) at *i, which it moves on; 0 at the end or at a zero; 0xfffd a bad surrogate */
+static uint32_t
+utf16_next(const uint8_t *s, unsigned n, unsigned *i)
+{
+	uint32_t c;
+
+	if (*i + 1 >= n) return 0;
+	c = (uint32_t)(s[*i] | s[*i + 1] << 8);
+	*i += 2;
+	if (c >= 0xd800 && c <= 0xdbff && *i + 1 < n) {
+		uint32_t d = (uint32_t)(s[*i] | s[*i + 1] << 8);
+
+		if (d >= 0xdc00 && d <= 0xdfff) {
+			*i += 2;
+			return 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
+		}
+	}
+	return c >= 0xd800 && c <= 0xdfff ? 0xfffd : c;
+}
+
+/* UTF-16LE to UTF-8 in `out`; a character not fit to show a '?'. Returns the length written. */
+static unsigned
+utf16_name(char *out, size_t room, const uint8_t *s, unsigned n)
+{
+	unsigned w = 0, i = 0;
+	uint32_t cp;
+
+	if (room == 0) return 0;
+	while ((cp = utf16_next(s, n, &i)) != 0) {
+		unsigned len;
+
+		if (cp == 0xfffd || !name_shown(cp)) cp = '?';
+		len = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+		if (w + len >= room) break;
+		if (len == 1) {
+			out[w++] = (char)cp;
+		} else if (len == 2) {
+			out[w++] = (char)(0xc0 | cp >> 6);
+			out[w++] = (char)(0x80 | (cp & 0x3f));
+		} else if (len == 3) {
+			out[w++] = (char)(0xe0 | cp >> 12);
+			out[w++] = (char)(0x80 | (cp >> 6 & 0x3f));
+			out[w++] = (char)(0x80 | (cp & 0x3f));
+		} else {
+			out[w++] = (char)(0xf0 | cp >> 18);
+			out[w++] = (char)(0x80 | (cp >> 12 & 0x3f));
+			out[w++] = (char)(0x80 | (cp >> 6 & 0x3f));
+			out[w++] = (char)(0x80 | (cp & 0x3f));
+		}
+	}
+	out[w] = 0;
+	return w;
+}
+
+/*
+ * The Current PLMN's description says nothing of its encoding: bytes ("Telekom.de"), or UTF-16LE (中国移动). Taken for
+ * UTF-16 only when it cannot well be bytes: an even length, not all printable ASCII (that is taken as it is, as before),
+ * not nearly all of it either (ASCII with a stray byte: the '?' rule below), and every character one of a name's scripts
+ * -- bytes read in pairs rarely are: "Telef\xf3nica" gives a private-use character. A control among them is let by (it
+ * is a '?' in the name), but at least one character must be a script's.
+ */
+static bool
+looks_utf16(const uint8_t *s, unsigned n)
+{
+	unsigned printable = 0, i = 0, chars = 0;
+	uint32_t cp;
+
+	if (n < 2 || n % 2 != 0) return false;
+	for (unsigned k = 0; k < n; k++) printable += s[k] >= 0x20 && s[k] <= 0x7e;
+	if (printable == n || printable * 10 >= n * 9) return false;
+	while ((cp = utf16_next(s, n, &i)) != 0) {
+		if (cp < 0x20) continue;
+		if (!name_script(cp)) return false;
+		chars++;
+	}
+	return chars > 0;
+}
+
+/*
  * (2026-11-24) a name from Get PLMN Name: encoding 1 = UCS-2 little-endian, 0 = the GSM 7-bit alphabet -- one character a
  * byte (`packed` false: the SIM's service provider name) or packed septets (`packed`: the network's names, `spare` unused bits
- * in the last byte). Characters outside printable ASCII become '?'. Returns the length written.
+ * in the last byte). Characters outside printable ASCII become '?' -- in UCS-2 (2026-12-14) those not fit to show
+ * (name_shown): Chinese and the rest come out as UTF-8. Returns the length written.
  */
 static unsigned
 plmn_text(char *out, size_t room, uint8_t encoding, const uint8_t *s, unsigned n, bool packed, uint8_t spare)
@@ -26,12 +131,7 @@ plmn_text(char *out, size_t room, uint8_t encoding, const uint8_t *s, unsigned n
 
 	if (room == 0) return 0;
 	if (encoding == 1) {
-		for (unsigned i = 0; i + 1 < n && w + 1 < room; i += 2) {
-			uint16_t c = (uint16_t)(s[i] | s[i + 1] << 8);
-
-			if (c == 0) break;
-			out[w++] = c >= 0x20 && c <= 0x7e ? (char)c : '?';
-		}
+		w = utf16_name(out, room, s, n);
 	} else if (!packed || ({ bool text = n > 0; for (unsigned i = 0; i < n; i++) text = text && s[i] >= 0x20 && s[i] <= 0x7e; text; })) {
 		/* (11-24: this modem gives the network's names one character a byte, "spare bits" or not -- read as packed septets
 		 * "Swisscom" came out "Sn%?7nX7m": all-printable bytes are taken as they are) */
@@ -150,16 +250,21 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 			 * (11-23: TLV 0x12, libqmi's "Current PLMN"; it read 0x10, the one-byte roaming indicator, so never matched)
 			 * the current PLMN: MCC, MNC (16 bits each), the description's length and bytes. The name is the
 			 * network's, and goes to the log and to a sysctl: up to a zero, and every byte that is not printable
-			 * ASCII a '?' (an escape would act on the console that shows it)
+			 * ASCII a '?' (an escape would act on the console that shows it). (2026-12-14) A description in UTF-16
+			 * (looks_utf16: China Mobile's 中国移动 on the tester's phone) as UTF-8, its controls a '?' all the same.
 			 */
 			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1, i;
 
 			next.mcc = le16(value);
 			next.mnc = le16(value + 2);
-			for (i = 0; i < n && value[5 + i] != 0; i++) {
-				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
+			if (looks_utf16(value + 5, value[4])) {
+				utf16_name(next.operator_name, sizeof(next.operator_name), value + 5, value[4]);
+			} else {
+				for (i = 0; i < n && value[5 + i] != 0; i++) {
+					next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
+				}
+				next.operator_name[i] = 0;
 			}
-			next.operator_name[i] = 0;
 		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
 			/* (11-23) 5G NSA: the LTE anchor's strength gives the bars, the NR leg the 5G type (as an iPhone shows it);
 			 * NR alone (SA) gives both */
