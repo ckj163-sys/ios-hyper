@@ -15,6 +15,77 @@ le16(const uint8_t *p)
 }
 
 /*
+ * (tester's phone, 2026-12-14) "Current PLMN" (TLV 0x12) carries the network name as UTF-16LE on this phone
+ * ("中国移动" = 2d 4e fd 56 fb 79 bb 52 -> "-N?V?y?R" before). All-printable ASCII is taken as it is
+ * (older modems / some networks); anything else as UTF-16LE.
+ */
+static void
+plmn_utf16(char *out, size_t room, const uint8_t *s, unsigned n)
+{
+	size_t w = 0;
+	bool ascii = n > 0;
+
+	for (unsigned i = 0; i < n; i++) {
+		ascii = ascii && s[i] >= 0x20 && s[i] <= 0x7e;
+	}
+	if (ascii) {
+		for (unsigned i = 0; i < n && w + 1 < room; i++) {
+			out[w++] = (char)s[i];
+		}
+		if (w > 0 && out[w - 1] == ' ') {
+			w--;
+		}
+		out[w] = 0;
+		return;
+	}
+	for (unsigned i = 0; i + 1 < n && w + 1 < room; i += 2) {
+		uint16_t c = (uint16_t)(s[i] | s[i + 1] << 8);
+		uint32_t cp;
+
+		if (c == 0) {
+			break;
+		}
+		cp = c;
+		if (c >= 0xd800 && c <= 0xdbff && i + 3 < n) {
+			uint16_t d = (uint16_t)(s[i + 2] | s[i + 3] << 8);
+
+			if (d >= 0xdc00 && d <= 0xdfff) {
+				cp = 0x10000 + ((uint32_t)(c - 0xd800) << 10) + (d - 0xdc00);
+				i += 2;
+			}
+		}
+		if (cp < 0x80) {
+			if (w + 1 >= room) {
+				break;
+			}
+			out[w++] = (char)cp;
+		} else if (cp < 0x800) {
+			if (w + 2 >= room) {
+				break;
+			}
+			out[w++] = (char)(0xc0 | (cp >> 6));
+			out[w++] = (char)(0x80 | (cp & 0x3f));
+		} else if (cp < 0x10000) {
+			if (w + 3 >= room) {
+				break;
+			}
+			out[w++] = (char)(0xe0 | (cp >> 12));
+			out[w++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+			out[w++] = (char)(0x80 | (cp & 0x3f));
+		} else {
+			if (w + 4 >= room) {
+				break;
+			}
+			out[w++] = (char)(0xf0 | (cp >> 18));
+			out[w++] = (char)(0x80 | ((cp >> 12) & 0x3f));
+			out[w++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+			out[w++] = (char)(0x80 | (cp & 0x3f));
+		}
+	}
+	out[w] = 0;
+}
+
+/*
  * (2026-11-24) a name from Get PLMN Name: encoding 1 = UCS-2 little-endian, 0 = the GSM 7-bit alphabet -- one character a
  * byte (`packed` false: the SIM's service provider name) or packed septets (`packed`: the network's names, `spare` unused bits
  * in the last byte). Characters outside printable ASCII become '?'. Returns the length written.
@@ -156,10 +227,8 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 
 			next.mcc = le16(value);
 			next.mnc = le16(value + 2);
-			for (i = 0; i < n && value[5 + i] != 0; i++) {
-				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
-			}
-			next.operator_name[i] = 0;
+			plmn_utf16(next.operator_name, sizeof(next.operator_name), value + 5, value[4]);
+			(void)i;
 		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
 			/* (11-23) 5G NSA: the LTE anchor's strength gives the bars, the NR leg the 5G type (as an iPhone shows it);
 			 * NR alone (SA) gives both */
