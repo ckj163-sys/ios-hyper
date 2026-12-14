@@ -68,7 +68,9 @@ Metal 经由 metal2vulkan，OpenGL ES 经由 zink。以下四款游戏都能以�
 | **几何冲刺（Geometry Dash）** · OpenGL ES | **我的世界（Minecraft）** · OpenGL ES |
 |---|---|
 | <img src="Documentation/screenshots/games/geometry-dash.jpg" width="420" alt="几何冲刺"> | <img src="Documentation/screenshots/games/minecraft.jpg" width="420" alt="我的世界"> |
+
 | **原神（Genshin Impact）** · Metal | **使命召唤手游（Call of Duty: Mobile）** · Metal |
+|---|---|
 | <img src="Documentation/screenshots/games/genshin-impact.jpg" width="420" alt="原神"> | <img src="Documentation/screenshots/games/call-of-duty.jpg" width="420" alt="使命召唤手游"> |
 
 ## 尚未支持
