@@ -3838,7 +3838,7 @@ hakios_gen8_set_speed(uint32_t index)
  * Every GOV_LOOK_MS: the share of the time the core worked (its submissions' own stamps), and the lowest speed that
  * would have done that work in GOV_LOAD % of the time -- up at once, to the ceiling at once from GOV_JUMP %, down after
  * GOV_DOWN_LOOKS looks to the most any of them wanted. Nothing submitted for GOV_IDLE_LOOKS looks: the resting speed, and
- * the thread sleeps until the next submission, which wakes it for GOV_WAKE. Work in hand that is not over says nothing of
+ * the thread sleeps until the next submission, which wakes it at gpu8_wake_mhz. Work in hand that is not over says nothing of
  * the load until it is: the ceiling -- but for GOV_STUCK_LOOKS looks without any submission done at most: a core that hangs
  * (and that the recovery did not bring back) stood at 1050 MHz for the rest of the run. The ceiling is gpu8_speed, less the thermal
  * guard's steps (board/thermal.c), never under GOV_LEAST. The memory's bandwidth goes with each speed (qcom,bus-freq).
@@ -3846,15 +3846,36 @@ hakios_gen8_set_speed(uint32_t index)
  */
 extern uint32_t hakios_thermal_guard(void);
 static TUNABLE(uint32_t, gpu_gov_on, "gpu8_gov", 1);
-#define GOV_LOOK_MS             50
-#define GOV_IDLE_LOOKS          6
+/*
+ * (2026-12-14, owner: "liquid glass always lags a bit") A glass animation starts after a pause: the core rested at 222 MHz,
+ * woke at 646 and was looked at again only 50 ms -- six frames at 120 Hz -- later, so the first frames of every animation
+ * were drawn slow (the logs: 1.4-3.8 ms a frame waiting for the GPU, most of the time at 222-422 MHz). Now it wakes at
+ * gpu8_wake_mhz (902) and is looked at every gpu8_look_ms (16): it follows the work within two frames, up and down. The
+ * waits below are times now, whatever the look: resting after 300 ms of nothing, down after 200 ms, stuck after 5 s.
+ * gpu8_look_ms=50 gpu8_wake_mhz=646: as before.
+ */
+static TUNABLE(uint32_t, gov_look_ms, "gpu8_look_ms", 16);
+static TUNABLE(uint32_t, gov_wake_mhz, "gpu8_wake_mhz", 902);
+#define GOV_LOOK_MS             (gov_look_ms >= 4 && gov_look_ms <= 200 ? gov_look_ms : 16)
+#define GOV_IDLE_LOOKS          ((300 + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
 #define GOV_REST                2               /* 222 MHz, the memory at 5.3 GB/s */
 #define GOV_LEAST               5               /* 422 MHz: the least while something is drawn */
-#define GOV_WAKE                9               /* 646 MHz */
 #define GOV_LOAD                50
 #define GOV_JUMP                85
-#define GOV_DOWN_LOOKS          4
-#define GOV_STUCK_LOOKS         100             /* 5 s (the service resets a core after 3: BoardGPU.cpp GPU_STUCK_MS) */
+#define GOV_DOWN_LOOKS          ((200 + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
+#define GOV_STUCK_LOOKS         (5000 / GOV_LOOK_MS)            /* 5 s (the service resets a core after 3: BoardGPU.cpp GPU_STUCK_MS) */
+
+/* the first speed at least gpu8_wake_mhz (646 MHz, as before, if none is) */
+static uint32_t
+gov_wake_index(void)
+{
+	for (uint32_t i = 1; i < GPU_SPEEDS && i < GPU_SPEEDS_MAX; i++) {
+		if (gpu_speeds[i].hz / 1000000 >= gov_wake_mhz) {
+			return i;
+		}
+	}
+	return 9;
+}
 #define GOV_SAY_MS              30000
 /*
  * (12-07) The frame's own time. By load alone the core stood at 422 MHz nearly always (a frame every 17-100 ms is 8-
@@ -3933,7 +3954,7 @@ gov_thread(__unused void *parameter, __unused wait_result_t result)
 			stuck = 0;
 		} else if (++stuck == GOV_STUCK_LOOKS) {
 			say("gov: the core has had work for %u s and has done none of it: the resting speed until it does\n",
-			    GOV_STUCK_LOOKS * GOV_LOOK_MS / 1000);
+			    (unsigned)(GOV_STUCK_LOOKS * GOV_LOOK_MS / 1000));
 		}
 
 		if (stuck >= GOV_STUCK_LOOKS) {
@@ -3953,7 +3974,7 @@ gov_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		} else if (rested || quiet >= GOV_IDLE_LOOKS) {
 			quiet = down = down_most = 0;
-			if (!gov_to(&at, MIN(cap, GOV_WAKE), &votes)) {
+			if (!gov_to(&at, MIN(cap, gov_wake_index()), &votes)) {
 				break;
 			}
 		} else {
