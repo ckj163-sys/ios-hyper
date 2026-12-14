@@ -60,6 +60,17 @@ echo "PHONE_PULL=$HOME/ios-hyper-phone"              >> ios-hyper.conf
 | App Store | Apple 官方的 App Store，可用你的 Apple 账户正常下载和安装 App。需要一个注册文件（enrollment snapshot，见指南） |
 | iCloud | 通过本地 USB 桥接，借助机主的 Mac 连接 Apple 账户，在“设置”中进行原生 iCloud 登录 |
 
+## 游戏
+
+iOS 游戏使用 Metal 或 OpenGL ES 绘制。在这台手机上，两者最终都通过 Mesa 的 Turnip（Vulkan）运行在 Adreno 840 上：
+Metal 经由 metal2vulkan，OpenGL ES 经由 zink。以下四款游戏都能以各自的默认帧率流畅运行。
+
+| **几何冲刺（Geometry Dash）** · OpenGL ES | **我的世界（Minecraft）** · OpenGL ES |
+|---|---|
+| <img src="Documentation/screenshots/games/geometry-dash.jpg" width="420" alt="几何冲刺"> | <img src="Documentation/screenshots/games/minecraft.jpg" width="420" alt="我的世界"> |
+| **原神（Genshin Impact）** · Metal | **使命召唤手游（Call of Duty: Mobile）** · Metal |
+| <img src="Documentation/screenshots/games/genshin-impact.jpg" width="420" alt="原神"> | <img src="Documentation/screenshots/games/call-of-duty.jpg" width="420" alt="使命召唤手游"> |
+
 ## 尚未支持
 
 - Siri 和 Apple 智能。
