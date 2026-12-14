@@ -41,7 +41,7 @@ su_() { adb exec-out su -c "$1" | tr -d '\r'; }
 [ "$(su_ 'id -u')" = 0 ] || die "no root for the shell (grant \"Shell\" in KernelSU/Magisk)"
 status=$(su_ 'gsi_tool status' | head -1)
 [ "$status" != installed ] || die "this phone already has a DSU (gsi_tool status: installed). To replace it (iOS's data goes with it): adb shell su -c 'gsi_tool wipe', then run this again"
-free=$(su_ 'df -B1 /data | tail -1' | awk '{print $4}')
+free=$(su_ 'df /data | tail -1' | awk '{print $4 * 1024}')   # (toybox df: 1K blocks; -B1 is not supported)
 need=$((SIZE + isz))
 free_gb=$((free / 1000000000)); need_gb=$((need / 1000000000))
 [ "$free" -gt $((need + 16 * 1024 * 1024 * 1024)) ] ||
