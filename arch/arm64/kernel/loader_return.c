@@ -157,8 +157,10 @@ static volatile bool loader_keep_replaying;
 static bool
 loader_keep_wanted(const char *line)
 {
+	/* (2026-12-14) and the stacks of a process the watchdog kills (hk_stack_watchdog: YouTube's 0x8badf00d left only its
+	 * "exec:" line, the stacks were pushed out of the ring before the run's end) */
 	static const char *const prefixes[] = { "dtouch: ", "dgpu: ", "hakios26: ", "exec: ", "hakios: crash ", "hakios:   x0 ",
-		"hakios:   frame " };
+		"hakios:   frame ", "stacks: ", "hakios: stacks ", "hakios:   thread ", "hakios:   image " };
 	static unsigned dyld_lines;
 
 	/* boot-arg keep_words="a,b": any line containing one of them (e.g. the wallpaper's: keep_words=oster,allpaper) */
