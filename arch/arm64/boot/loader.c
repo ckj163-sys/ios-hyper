@@ -129,6 +129,11 @@ efi_main(efi_handle image, efi_system_table *st)
 		flush_log();
 		print("== XNULOADER run (autoboot) ==\n");
 		if (run_kernel(0, 0)) {
+			if (kernel_power_off) {
+				hc_take_back("before the switched-off mark");
+				menu_off_mark(menu_slot_part, 1);       /* (autoboot.c: a cable that wakes it again: dark) */
+				power_off();
+			}
 			reboot();
 		}
 		print("autoboot: the kernel was not started\n");

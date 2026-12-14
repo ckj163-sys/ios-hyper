@@ -95,12 +95,64 @@ menu_screen_choice(int os, int act)
 }
 
 /* a black screen (Shut Down) */
+/*
+ * (2026-12-14, owner: "can it also turn off the rear display at the same time as the front one") the rear screen (596 x 976,
+ * DSI 1) shows the picture the bootloader left right after the main screen's in Mu's Display_Reserved, its pipe re-reading
+ * it every frame (drivers/board/rear.c: 0xfd3f0400, stride 2384). Black there is the OLED's pixels off, as on the front.
+ * Only when the main screen's picture ends exactly where the rear's begins (the layout rear.c was written from); the
+ * picture is kept, and put back for the menu.
+ */
+#define REAR_PICTURE            0xfd3f0400ULL
+#define REAR_PICTURE_BYTES      (2384ULL * 976)
+
+static uint32_t *rear_kept;
+
+static int
+rear_picture_here(void)
+{
+	return SCREEN.base != 0 && SCREEN.base + (uint64_t)SCREEN.height * SCREEN.stride == REAR_PICTURE;
+}
+
+static void
+menu_rear_black(void)
+{
+	volatile uint32_t *rear = (volatile uint32_t *)(uintptr_t)REAR_PICTURE;
+
+	if (!rear_picture_here()) {
+		print("ios-hyper: the rear screen's picture is not where it was: left as it is\n");
+		return;
+	}
+	if (rear_kept == NULL && EFI_ERROR(BS->allocate_pool(4 /* EfiBootServicesData */, REAR_PICTURE_BYTES, (void **)&rear_kept))) {
+		rear_kept = NULL;
+	}
+	for (uint64_t i = 0; i < REAR_PICTURE_BYTES / 4; i++) {
+		if (rear_kept != NULL) {
+			rear_kept[i] = rear[i];
+		}
+		rear[i] = 0;
+	}
+}
+
+static void
+menu_rear_back(void)
+{
+	volatile uint32_t *rear = (volatile uint32_t *)(uintptr_t)REAR_PICTURE;
+
+	if (rear_kept == NULL || !rear_picture_here()) {
+		return;
+	}
+	for (uint64_t i = 0; i < REAR_PICTURE_BYTES / 4; i++) {
+		rear[i] = rear_kept[i];
+	}
+}
+
 static void
 menu_screen_black(void)
 {
 	if (!menu_screen_usable()) {
 		return;
 	}
+	menu_rear_black();
 	screen_quiet = 1;
 	for (uint32_t y = 0; y < SCREEN.height; y++) {
 		for (uint32_t x = 0; x < SCREEN.width; x++) {

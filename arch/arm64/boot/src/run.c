@@ -872,6 +872,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			print("  (pa-va slide %x: subtract it from physical addresses to symbolicate)\n", slide);
 			set_result("early-exception", 0, loader_ctx[CTX_ELR]);
 			klog_len = klog_len > (1u << 20) ? 0 : klog_len;
+		} else if (reason == 3) {
+			print("the kernel halted (iOS's Shut Down): the phone is to be switched off\n");
+			set_result("halted", klog_len, 0);
+			kernel_power_off = 1;
 		} else {
 			set_result("returned", klog_len, 0);
 		}

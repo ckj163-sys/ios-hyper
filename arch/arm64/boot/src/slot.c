@@ -337,3 +337,51 @@ menu_next_ios(const char *part)
 	}
 	return 1;
 }
+
+/*
+ * (2026-12-14) "The menu switched the phone off": a block at 95 MiB + 4 KB (after the wish's) starting "IOSHOFF1", written
+ * right before the menu's Shut Down or iOS's switches the phone off, erased at the next start whatever it is. Xiaomi's
+ * boot loader says the same (bootinfo.pureason=0x40010 pdreason=0x2) of a restart of HyperOS with the cable in as of the
+ * cable waking a phone that was switched off: only this mark tells the two apart. set 1: write it; set 0: read and erase
+ * it, 1 if it was there.
+ */
+#define MENU_OFF_OFFSET         ((95ULL << 20) + 4096)
+
+static int
+menu_off_mark(const char *part, int set)
+{
+	efi_block_io *bio = part != NULL ? partition_named(part) : NULL;
+	static uint8_t blk[4096] __attribute__((aligned(4096)));
+	uint64_t bs;
+	int was;
+
+	if (bio == NULL || !hc_list_is_uefis()) {
+		return 0;
+	}
+	bs = bio->media->block_size;
+	if (bs == 0 || bs > sizeof(blk) || MENU_OFF_OFFSET % bs || (bio->media->last_block + 1) * bs < MENU_OFF_OFFSET + bs) {
+		return 0;
+	}
+	if (set) {
+		memset(blk, 0, bs);
+		memcpy(blk, "IOSHOFF1", 8);
+		was = 1;
+	} else {
+		if (EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, MENU_OFF_OFFSET / bs, bs, blk))) {
+			return 0;
+		}
+		was = memcmp(blk, "IOSHOFF1", 8) == 0;
+		if (!was) {
+			return 0;               /* (nothing to erase: no write) */
+		}
+		memset(blk, 0, bs);
+	}
+	if (EFI_ERROR(bio->write_blocks(bio, bio->media->media_id, MENU_OFF_OFFSET / bs, bs, blk))) {
+		print("ios-hyper: the switched-off mark could not be %s\n", set ? "written" : "erased");
+		return set ? 0 : was;
+	}
+	if (bio->flush_blocks != NULL) {
+		bio->flush_blocks(bio);
+	}
+	return was;
+}

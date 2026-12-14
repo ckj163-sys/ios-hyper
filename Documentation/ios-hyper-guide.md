@@ -142,6 +142,11 @@ adb shell su -c 'sh /data/local/tmp/ios-hyper-switch.sh'
 
 From now on, every time the phone turns on, the menu asks: **HyperOS** (first), **iOS**, **Restart**, **Shut Down**.
 
+**Shut Down** (in the menu, or iOS's own in Settings) switches the phone off. With the USB cable in, the phone's charger
+chip would switch it straight back on, so instead both screens go dark while it charges, like a locked phone: press
+**Power** for the menu. Unplug the cable and it switches fully off within a few seconds. Switching on with the power
+button while the cable is in shows this dark screen first; press **Power** once more for the menu.
+
 ## 8. Using iOS
 
 - **App Store: not yet for everyone.** Everything for it is built in, but it needs two personal things made with a Mac's help: (1) an Apple ID already signed in

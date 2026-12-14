@@ -422,7 +422,14 @@ static_kvtophys(const void *va)
 }
 
 /*
- * Jump to the loader's return stub. reason: 0 = orderly end, 2 = checkpoint.
+ * Why the kernel goes back to the loader, for loader_return()'s jump (2026-12-14): 0 an orderly end (the loader restarts
+ * the phone, as it always did), 3 a halt -- iOS's Shut Down, halt_all_cpus(FALSE): the loader powers the phone off. A
+ * loader that knows no 3 takes it as 0.
+ */
+uint64_t loader_return_why;
+
+/*
+ * Jump to the loader's return stub. reason: 0 = orderly end, 2 = checkpoint, 3 = power off.
  * Returns only if no loader is listening.
  */
 static void
@@ -580,7 +587,7 @@ loader_return(void)
 	(void) ml_set_interrupts_enabled(FALSE);
 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
 	if (quiescing) {
-		loader_jump(0, 0);
+		loader_jump(loader_return_why, 0);
 		return;
 	}
 	quiescing = true;
@@ -630,7 +637,7 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
-	loader_jump(0, 0);
+	loader_jump(loader_return_why, 0);
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */

@@ -210,6 +210,8 @@ menu_to_hyperos(const char *why)
  * long press Esc -- taken too). Every key seen is logged (the note in boot_b).
  * Returns 1 HyperOS, 2 iOS, 3 Restart, 4 Shut Down.
  */
+#define MENU_POWER_SETTLE       100     /* (rounds of 20 ms: 2 s) */
+
 static int
 menu_wait(unsigned seconds)
 {
@@ -238,6 +240,15 @@ menu_wait(unsigned seconds)
 			} else if (key.scan == 0x0002 && row < 3) {     /* Volume Down: one row down */
 				row++;
 			} else if (key.scan == 0x0102 || key.scan == 0x0017 || key.unicode == 0x000d) {
+				/*
+				 * (2026-12-14) Not in the menu's first 2 seconds: the power key held to switch the phone on comes in as
+				 * a press when it is let go -- with the faster start-up (12-13) after the menu is up, so the menu chose
+				 * HyperOS by itself at every power-on (the owner: "never goes to the boot menu").
+				 */
+				if (t < MENU_POWER_SETTLE) {
+					print("ios-hyper: power in the menu's first 2 s: the press that switched the phone on, not a choice\n");
+					continue;
+				}
 				return row + 1;
 			}
 			if (row != was) {
@@ -266,6 +277,9 @@ menu_power(int off)
 	print("ios-hyper: %s\n", off ? "Shut Down" : "Restart");
 	if (menu_slot_part != NULL) {
 		slot_flags(menu_slot_part, SLOT_SUCCESSFUL, SLOT_UNBOOTABLE);
+	}
+	if (off) {
+		menu_off_mark(menu_slot_part, 1);       /* (a cable that wakes the phone again: dark, not the menu) */
 	}
 	flush_log();
 	menu_note(menu_slot_part);
@@ -322,6 +336,317 @@ connect_everything(void)
 	    (READ_SYSREG(CNTVCT_EL0) - t0) * 1000 / READ_SYSREG(CNTFRQ_EL0));
 }
 
+/*
+ * (2026-12-14) Why the phone started, as Xiaomi's boot loader says it in its device tree (the firmware's configuration
+ * table b1b621d5-..., which UEFI keeps): /chosen's bootargs and the boot configuration at the end of its ramdisk. HyperOS
+ * started normally has "bootinfo.pureason=0x80001 bootinfo.pdreason=0x2 mtdoops.bootmode=normal
+ * bootmonitor.bootmode=normal mca_log.charge_boot_mode=0" on its command line. Only these keys are said in the log (the
+ * rest has serial numbers). A start by the charger -- the phone switched off with the cable in, which the charger chip
+ * switches back on: the boot loader still says "normal" then (12-14 test: bootmode=normal, charge_boot_mode=0), but
+ * bootinfo.pureason is 0x40010 against 0x80001 for a restart -- its low byte the PMIC's power-on reason (PON_REASON1:
+ * 0x01 hard reset, 0x08 DC charger, 0x10 USB charger, 0x80 the power key). Charger bits without the power key's (or a
+ * boot mode that names charging): boot_reason_probe returns 1.
+ */
+static uint64_t boot_pureason = ~0ULL;          /* bootinfo.pureason, ~0 when not given */
+static const char *const boot_keys[] = { "androidboot.mode", "bootmonitor.bootmode", "mtdoops.bootmode",
+                                          "mca_log.charge_boot_mode", "bootinfo.pureason", "bootinfo.pdreason",
+                                          "androidboot.bootreason", "silent_boot.mode" };
+
+static uint32_t
+fdt_be32(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* "key=value" (a command line) or "key = \"value\"" (a boot configuration); 1 if a value says the charger started us */
+static int
+boot_reason_say(const char *where, const char *text, uint64_t len)
+{
+	int charger = 0;
+
+	for (uint64_t i = 0; i < len; i++) {
+		if (i > 0 && text[i - 1] != ' ' && text[i - 1] != '\n' && text[i - 1] != 0 && text[i - 1] != '\t') {
+			continue;
+		}
+		for (unsigned k = 0; k < sizeof(boot_keys) / sizeof(boot_keys[0]); k++) {
+			uint64_t n = str_len(boot_keys[k]), v, e;
+			int charging = 0, zero = 1;
+
+			if (i + n >= len || memcmp(text + i, boot_keys[k], n) != 0) {
+				continue;
+			}
+			for (v = i + n; v < len && text[v] == ' '; v++) {
+			}
+			if (v >= len || text[v] != '=') {
+				continue;
+			}
+			for (v++; v < len && (text[v] == ' ' || text[v] == '"'); v++) {
+			}
+			for (e = v; e < len && e - v < 40 && text[e] != ' ' && text[e] != '\n' && text[e] != 0 && text[e] != '"'; e++) {
+			}
+			print("ios-hyper: start: %s: %s=", where, boot_keys[k]);
+			for (uint64_t c = v; c < e; c++) {
+				put_char(text[c] >= 0x20 && text[c] < 0x7f ? text[c] : '?');
+				if (c + 4 < e && memcmp(text + c, "harg", 4) == 0) {
+					charging = 1;                   /* "charger", "charging", "Charger" ... */
+				}
+				if (text[c] != '0') {
+					zero = 0;
+				}
+			}
+			print("\n");
+			if ((k <= 2 && charging) || (k == 3 && e > v && !zero)) {
+				charger = 1;
+			}
+			if (k == 4) {                           /* bootinfo.pureason=0x...: kept for boot_reason_probe */
+				const char *h = text + v;
+				uint64_t value = 0;
+
+				if (e - v > 2 && h[0] == '0' && (h[1] == 'x' || h[1] == 'X') && number_given(&h, 16, &value)) {
+					boot_pureason = value;
+				}
+			}
+		}
+	}
+	return charger;
+}
+
+static int
+boot_reason_probe(void)
+{
+	static const efi_guid dtb = { 0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 } };
+	const uint8_t *f = NULL;
+	uint32_t total, off_struct, off_strings, size_struct, size_strings;
+	uint64_t initrd_start = 0, initrd_end = 0;
+	int depth = 0, in_chosen = 0, charger = 0;
+
+	for (uint64_t i = 0; ST->tables != NULL && i < ST->nr_tables && i < 32; i++) {
+		if (memcmp(&ST->tables[i].guid, &dtb, sizeof(dtb)) == 0) {
+			f = (const uint8_t *)ST->tables[i].table;
+		}
+	}
+	if (f == NULL || fdt_be32(f) != 0xd00dfeed) {
+		print("ios-hyper: start: no device tree from the firmware%s\n", f == NULL ? "" : " (not one: no magic)");
+		return 0;
+	}
+	total = fdt_be32(f + 4);
+	off_struct = fdt_be32(f + 8);
+	off_strings = fdt_be32(f + 12);
+	size_strings = fdt_be32(f + 32);
+	size_struct = fdt_be32(f + 36);
+	if (total > (64u << 20) || off_struct >= total || size_struct > total - off_struct || off_strings >= total ||
+	    size_strings > total - off_strings) {
+		print("ios-hyper: start: the firmware's device tree is not sound (%d bytes)\n", (uint64_t)total);
+		return 0;
+	}
+	for (uint32_t at = off_struct; at + 4 <= off_struct + size_struct;) {
+		uint32_t token = fdt_be32(f + at);
+
+		at += 4;
+		if (token == 1) {                       /* FDT_BEGIN_NODE: the name, NUL-ended, padded to 4 */
+			const char *name = (const char *)f + at;
+			uint32_t n = 0;
+
+			while (at + n < off_struct + size_struct && name[n] != 0) {
+				n++;
+			}
+			depth++;
+			in_chosen = depth == 2 && n == 6 && memcmp(name, "chosen", 6) == 0;
+			at += (n + 4) & ~3u;
+		} else if (token == 2) {                /* FDT_END_NODE */
+			if (in_chosen && depth == 2) {
+				break;
+			}
+			depth--;
+		} else if (token == 3) {                /* FDT_PROP: length, name's offset, the value padded to 4 */
+			uint32_t len, nameoff;
+			const char *pname;
+			const uint8_t *v;
+
+			if (at + 8 > off_struct + size_struct) {
+				break;
+			}
+			len = fdt_be32(f + at);
+			nameoff = fdt_be32(f + at + 4);
+			at += 8;
+			if (len > off_struct + size_struct - at || nameoff >= size_strings) {
+				break;
+			}
+			v = f + at;
+			at += (len + 3) & ~3u;
+			if (!in_chosen || depth != 2) {
+				continue;
+			}
+			pname = (const char *)f + off_strings + nameoff;
+			if (str_eq(pname, "bootargs")) {
+				charger |= boot_reason_say("bootargs", (const char *)v, len);
+			} else if (str_eq(pname, "linux,initrd-start") && (len == 4 || len == 8)) {
+				initrd_start = len == 4 ? fdt_be32(v) : (uint64_t)fdt_be32(v) << 32 | fdt_be32(v + 4);
+			} else if (str_eq(pname, "linux,initrd-end") && (len == 4 || len == 8)) {
+				initrd_end = len == 4 ? fdt_be32(v) : (uint64_t)fdt_be32(v) << 32 | fdt_be32(v + 4);
+			}
+		} else if (token == 4) {                /* FDT_NOP */
+		} else {                                /* FDT_END, or not a device tree any more */
+			break;
+		}
+	}
+	if (initrd_start != 0 && initrd_end > initrd_start && initrd_end - initrd_start <= (256u << 20)) {
+		uint64_t tail = initrd_end - initrd_start < 65536 ? initrd_end - initrd_start : 65536;
+
+		charger |= boot_reason_say("bootconfig", (const char *)(uintptr_t)(initrd_end - tail), tail);
+	}
+	if (boot_pureason != ~0ULL && (boot_pureason & 0x18) != 0 && (boot_pureason & 0x80) == 0) {
+		charger = 1;
+	}
+	print("ios-hyper: start: %s\n", charger ? "BY THE CHARGER (the phone was off, the cable in)" : "not by the charger");
+	return charger;
+}
+
+/*
+ * (2026-12-14) Is the USB cable in? Read from the charger in the PMIH010X (SPMI bus 1, slave 7), whose USB input block
+ * (0x2900: type 0x02 charger, subtype 0xc1) has the input's real-time status at 0x10: 0x11 with the cable in, 0x04 the
+ * moment it comes out (read on the owner's phone under HyperOS, cable out and in again). Bit 4 is the plug-in. Through
+ * the PMIC arbiter's observer (version 8: SoC file spmi { core 0x0c400000, channel-map 0x0c403000, observer 0x0c4c0000 },
+ * drivers/board/spmi.h), reads only; the region is inside the firmware's AOSS device mapping (0x0b000000, 64 MB). The
+ * charger blocks belong to the audio DSP's charger firmware: nothing here writes them. Returns 1 in, 0 out, -1 when it
+ * cannot be told (no version 8 arbiter, no such channel, a block that is not the one read under HyperOS, a transfer that
+ * fails) -- then the menu does what it did before it could tell.
+ */
+#define CABLE_ARB_CORE          0x0c400000ULL
+#define CABLE_ARB_MAP           0x0c403000ULL
+#define CABLE_ARB_OBSERVER      0x0c4c0000ULL
+#define CABLE_PPID              0x729           /* slave 7, peripheral 0x29: the USB input */
+#define CABLE_USBIN_PLUGIN      0x10
+
+static uint64_t cable_observer;                 /* the channel's read registers, once found; 1 = looked, none */
+/* (read only on the way to the dark screen -- Shut Down, a start by the charger: an ordinary start never reads it) */
+
+static int
+cable_read(uint8_t reg, uint8_t *v)
+{
+	volatile uint32_t *ch = (volatile uint32_t *)(uintptr_t)cable_observer;
+	uint64_t t0 = READ_SYSREG(CNTVCT_EL0), limit = READ_SYSREG(CNTFRQ_EL0) / 500;      /* 2 ms */
+	uint32_t status;
+
+	ch[0] = (1u << 27) | (uint32_t)reg << 4;        /* extended register read long, 1 byte */
+	do {
+		status = ch[2];
+	} while (!(status & 1) && READ_SYSREG(CNTVCT_EL0) - t0 < limit);
+	if (status != 1) {
+		return 0;                               /* not done, or failed / denied / dropped */
+	}
+	*v = (uint8_t)ch[6];
+	return 1;
+}
+
+static int
+cable_in(void)
+{
+	uint8_t type = 0, subtype = 0, rt = 0;
+
+	if (cable_observer == 0) {
+		uint32_t version = *(volatile uint32_t *)(uintptr_t)CABLE_ARB_CORE;
+		uint32_t bus0 = *(volatile uint32_t *)(uintptr_t)(CABLE_ARB_CORE + 4) & 0x1fff;
+		uint32_t bus1 = *(volatile uint32_t *)(uintptr_t)(CABLE_ARB_CORE + 8) & 0x1fff;
+
+		cable_observer = 1;
+		if (version < 0x80000000u || bus0 + bus1 > 0x2000) {
+			print("ios-hyper: cable: arbiter version %x: not read\n", (uint64_t)version);
+			return -1;
+		}
+		for (uint32_t n = bus0; n < bus0 + bus1; n++) {
+			if ((*(volatile uint32_t *)(uintptr_t)(CABLE_ARB_MAP + 4ULL * n) & 0xfff) == CABLE_PPID) {
+				cable_observer = CABLE_ARB_OBSERVER + 0x20ULL * n;
+				break;
+			}
+		}
+		if (cable_observer == 1) {
+			print("ios-hyper: cable: no channel for the USB input among %d\n", (uint64_t)bus1);
+			return -1;
+		}
+		if (!cable_read(0x04, &type) || !cable_read(0x05, &subtype) || type != 0x02 || subtype != 0xc1) {
+			print("ios-hyper: cable: the block is type %x subtype %x, not the USB input: not read\n",
+			    (uint64_t)type, (uint64_t)subtype);
+			cable_observer = 1;
+			return -1;
+		}
+	}
+	if (cable_observer == 1 || !cable_read(0x10, &rt)) {
+		return -1;
+	}
+	return (rt & CABLE_USBIN_PLUGIN) != 0;
+}
+
+/*
+ * (2026-12-14) Switched on by the charger: what Android's charging screen does, without one. The screen black (the panel is
+ * OLED: black is off), nothing started. Power (after the 2 s the menu also waits, MENU_POWER_SETTLE): the menu. The cable
+ * out, if the firmware says so (Qualcomm's ChargerEx protocol, read only), or 30 minutes with no key: the phone off again
+ * (a cable still in switches it back on: dark again). Returns only for Power.
+ */
+#define CHARGER_STANDBY_ROUNDS  (30ULL * 60 * 50)       /* rounds of 20 ms: 30 minutes (the cable not known) */
+#define CHARGER_STANDBY_KNOWN   (12ULL * 3600 * 50)     /* 12 hours: the cable known, its removal ends it */
+
+static void
+charger_standby(void)
+{
+	static const efi_guid charger_ex_guid = QCOM_CHARGER_EX_GUID;
+	struct autoboot_text_in *in = (struct autoboot_text_in *)ST->con_in;
+	struct autoboot_key key;
+	efi_charger_ex *ex = NULL;
+	efi_status s = BS->locate_protocol(&charger_ex_guid, NULL, (void **)&ex);
+	unsigned out = 0, keys = 0;
+	uint8_t plugged = 1;
+
+	if (EFI_ERROR(s) || ex == NULL || ex->get_charger_presence == NULL) {
+		ex = NULL;
+	} else if (EFI_ERROR(ex->get_charger_presence(ex, &plugged))) {
+		ex = NULL;
+	}
+	int cable = cable_in();
+	uint64_t rounds = cable >= 0 || ex != NULL ? CHARGER_STANDBY_KNOWN : CHARGER_STANDBY_ROUNDS;
+
+	print("ios-hyper: charging, the screen dark: Power for the menu; %s\n", cable >= 0 ?
+	    (cable ? "the cable is in (the charger chip says), its removal switches the phone off" : "the charger chip says NO cable") :
+	    ex != NULL ? (plugged ? "the cable is in (the firmware says), its removal switches the phone off" :
+	    "the firmware says NO cable") : "whether the cable is in is not known: off again after 30 minutes");
+	menu_screen_black();
+	if (in != NULL && in->reset != NULL) {
+		in->reset(in, 0);
+	}
+	for (uint64_t t = 0; t < rounds; t++) {
+		while (in != NULL && in->read_key_stroke != NULL && !EFI_ERROR(in->read_key_stroke(in, &key))) {
+			if (keys++ < 20) {
+				print("ios-hyper: charging: key scan %x char %x\n", (uint64_t)key.scan, (uint64_t)key.unicode);
+			}
+			if ((key.scan == 0x0102 || key.scan == 0x0017 || key.unicode == 0x000d) && t >= MENU_POWER_SETTLE) {
+				print("ios-hyper: charging: Power: the menu\n");
+				menu_rear_back();
+				return;
+			}
+		}
+		if ((cable >= 0 || ex != NULL) && t % 50 == 0) {
+			plugged = 1;
+			if (cable >= 0) {
+				plugged = cable_in() != 0;      /* (-1, a read that failed: taken as in) */
+			} else if (EFI_ERROR(ex->get_charger_presence(ex, &plugged))) {
+				plugged = 1;
+			}
+			if (!plugged) {
+				if (++out >= 2) {
+					print("ios-hyper: charging: the cable is out: off\n");
+					menu_power(1);
+				}
+			} else {
+				out = 0;
+			}
+		}
+		wdt_pet();
+		BS->stall(20000);
+	}
+	print("ios-hyper: charging: %s without a key: off\n", rounds == CHARGER_STANDBY_ROUNDS ? "30 minutes" : "12 hours");
+	menu_power(1);
+}
+
 /* 1 when a bundle was loaded and its payload is ready for run_kernel() */
 static int
 autoboot(struct payload_info *pi)
@@ -350,6 +675,29 @@ autoboot(struct payload_info *pi)
 			print("ios-hyper: partition %s %s\n", first, partition_named(first) != NULL ? "found" : "STILL MISSING");
 		}
 
+		{
+			/*
+			 * Switched on by the charger after the menu or iOS switched the phone off: no menu on a phone its owner
+			 * switched off (Xiaomi's boot loader says "normal"). The same start reason without the mark is a restart of
+			 * HyperOS with the cable in (or the cable into a phone HyperOS switched off): the menu.
+			 */
+			int off_mark = menu_off_mark(first, 0);
+			int by_charger = boot_reason_probe();
+
+			print("ios-hyper: start: the menu %s switch the phone off before\n", off_mark ? "DID" : "did not");
+			/*
+			 * (2026-12-14, menu27: a phone switched off by the menu, then switched on by its power key with no cable,
+			 * went dark and off again at every try -- Xiaomi's start reason is the charger's for the key as well, the
+			 * charger having been the last thing the PMIC saw; the owner had to plug a cable in to get the menu) the
+			 * cable out: no charger can have switched the phone on: the menu.
+			 */
+			if (by_charger && off_mark && cable_in() == 0) {
+				print("ios-hyper: start: the cable is OUT: the power key, not the charger: the menu\n");
+			} else if (by_charger && off_mark) {
+				charger_standby();
+			}
+		}
+
 		int chosen = 0;
 
 		if (menu_next_ios(first)) {
@@ -371,6 +719,21 @@ autoboot(struct payload_info *pi)
 				menu_power(0);          /* (returns only when the firmware could not: the menu again) */
 				break;
 			case 4:
+				/*
+				 * (2026-12-14, owner: "why go through the boot sequence to bring us right back to that menu with the
+				 * screen off") the cable in: dark right here -- off, the charger would switch the phone back on into
+				 * the same dark screen. The cable out (or not known): off.
+				 */
+				if (cable_in() == 1) {
+					print("ios-hyper: Shut Down with the cable in: dark here, no power cycle\n");
+					if (menu_slot_part != NULL) {
+						slot_flags(menu_slot_part, SLOT_SUCCESSFUL, SLOT_UNBOOTABLE);
+					}
+					flush_log();
+					menu_note(menu_slot_part);
+					charger_standby();      /* (returns for Power: the menu again) */
+					break;
+				}
 				menu_power(1);
 				break;
 			default:
