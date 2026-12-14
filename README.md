@@ -78,10 +78,9 @@ WARNING: Delta Force suspended my account instantly due to the unusual environme
 
 - Siri and Apple Intelligence.
 - USB to a computer while iOS runs.
-- The battery always shows "charging".
+- Inaccurate battery reading and charge status.
 - Altimeter, Pedometer, NFC reader.
-- AirDrop, CarPlay
-- Touch ID
+- AirDrop, CarPlay, Touch ID
 - Dual SIM support
 
 ## Layout
