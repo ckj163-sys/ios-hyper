@@ -45,11 +45,11 @@ Each item has been checked on the developer's phone.
 | Wi-Fi | The phone's WCN7880 through Linux's ath12k driver and UniXNU's Peach core: joins saved networks by itself after a reset of the Wi-Fi chip |
 | Bluetooth | Pairing; Mirroring; Audio to headphones and speakers |
 | Calls | VoLTE: incoming and outgoing calls, answer, hang up, speakerphone |
-| Cellular | Mobile data (5G/LTE); Sending and receiving SMS through Messages; Settings' Cellular and Personal Hotspot rows |
+| Cellular | Mobile data (5G/LTE); Sending and receiving SMS through Messages; Cellular and Personal Hotspot rows in Settings |
 | Sound | Speakers both work; Microphone is functional |
 | Cameras | Front camera and the three back cameras (wide, ultra-wide and telephoto, chosen by the zoom) with a custom ISP |
 | Passcode | The lock screen's passcode |
-| Face ID | Enrolment in Settings and unlocking the lock screen with the front camera |
+| Face ID | Enrollment in Settings and unlocking the lock screen with the front camera |
 | Sensors | Rotation, proximity (the screen off at the ear), raise to wake, compass, motion |
 | GPS | The modem's GPS, into iOS's location services for every app |
 | Video | H.264 and HEVC played with software decoding (FFmpeg) |
@@ -66,6 +66,7 @@ Each item has been checked on the developer's phone.
 - Altimeter, Pedometer, NFC reader.
 - AirDrop, CarPlay
 - Touch ID
+- Dual SIM support
 
 ## Layout
 
@@ -78,4 +79,4 @@ The repository is HakiOS's tree ([Documentation/hakios.md](Documentation/hakios.
 | `external/` | Recipes for the outside projects, each fetched at a pinned version with our patch ([external/README.md](external/README.md)) |
 | `uefi/` | The phone's UEFI: Project Silicium's Mu-Silicium with this port's device package and patches |
 | `arch/arm64/boot/dts/popsicle/` | The phone's device package |
-| `drivers/board/` | The phone's drivers (display, GPU, touch, Wi-Fi, modem, audio, cameras, sensors, ...) |
+| `drivers/board/` | The phone's drivers (display, GPU, touch, Wi-Fi, modem, audio, cameras, sensors) |
