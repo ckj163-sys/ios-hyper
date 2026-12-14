@@ -9,9 +9,13 @@
  * is asked for as Linux's qcom-spmi-adc5-gen3.c does (registers in qcom-adc5-gen3-common.h): WRITES, but only to that ADC's
  * request registers, and only through a channel the arbiter says is this system's. From the voltage, a charge estimated on
  * a lithium-ion curve (4.45 V full), averaged slowly, handed to iOS's power source every 10 s (hakios_battery_report(),
- * battery.c). Charging is not measured: the phone is on the USB cable for these runs, so "on a charger, charging" below
- * 100 % and "full" at 100 (as 16.5 showed it); the voltage reads somewhat high while it charges.
- * Lines on the loader log: "vbat: ...".
+ * battery.c). Lines on the loader log: "vbat: ...".
+ *
+ * (2026-12-14) Whether a charger is there, and whether charge goes in, is no longer assumed ("on a charger, charging"
+ * below 100 %, as 16.5 showed it): the cable is read from the charger PMIC's USB input (slave 7 on the second bus,
+ * peripheral 0x29, its real-time status at 0x10 -- reads only, through the arbiter's observer), looked at every second
+ * between two looks at the battery, a change making a look at once (plug_watch_core.h); and charge going in from the
+ * charger's input current, on the ADC with the rest. Why, and what is shown from what: vbat_core.h.
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -30,6 +34,8 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 
 #include "mmio.h"
 #include "spmi.h"
+#include "plug_watch_core.h"
+#include "vbat_core.h"
 
 #define ADC_ID                  0x090           /* slave 0, peripheral 0x90: registers 0x9000 of the PMK8850 */
 #define ADC_HS                  0x45            /* handshake: 1 = ready */
@@ -44,12 +50,26 @@ HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 
 #define VBAT_SID                0x27            /* the charger PMIC: slave 7 on the second bus */
 #define VBAT_CHANNEL            0x8f
+#define IIN_CHANNEL             0x17            /* ... its input current (pmih010x_iin) */
+#define VPH_SID                 0x01
+#define VPH_CHANNEL             0x8e            /* the PMK8850's system supply */
 #define VBAT_SECONDS            10
 
+/* the charger PMIC's USB input (autoboot.c cable_in(): 0x11 with the cable in, 0x04 the moment it comes out) */
+#define USBIN_ID                0x729           /* slave 7, peripheral 0x29, on the second bus */
+#define USBIN_TYPE              0x04            /* 0x02, a charger's block ... */
+#define USBIN_SUBTYPE_WANTED    0xc1            /* ... of this subtype: the USB input */
+#define USBIN_INT_RT_STS        0x10
+#define USBIN_PLUGIN            0x10
+#define CABLE_LOOK_MS           1000            /* how often the cable is looked at between two looks at the battery */
+
 static struct hakios_spmi arb;
-static uint32_t load_mv = 105;          /* boot-arg vbat_load_mv: the sag under load added back (see vbat_thread) */
+static uint32_t load_mv = 105;          /* boot-arg vbat_load_mv: the sag under load added back (see vbat_look) */
+static uint32_t iin_charging = VBAT_IIN_CHARGING;  /* boot-arg vbat_iin_charging: the input current's code from which charge goes in; 0 = on the cable is charging */
 static uint16_t adc_channel;
 static vm_offset_t adc_write;
+static struct hakios_spmi usbin_arb;    /* the second bus, for the USB input: read only */
+static int usbin_channel = -1;          /* its channel there; -1: none, and the cable is not known */
 
 static const char *
 adc_read(uint8_t reg, uint8_t *bytes, uint32_t count)
@@ -167,69 +187,150 @@ adc_microvolts_div3(int code)
 	return code < 0 || code > 0x7fff ? -1 : (int)((int64_t)code * 1875000 * 3 / 0x70e4);
 }
 
-/* charge from voltage: a lithium-ion polymer cell of 4.45 V full (the device tree's max_vbat 4455 mV) */
+/* Is the USB cable in? 1 in, 0 out, -1 not known (no USB input found at the start, or a read that failed). Reads only. */
 static int
-battery_percent(int mv)
+vbat_cable(void)
 {
-	static const int16_t curve[][2] = {
-		{ 4400, 100 }, { 4330, 95 }, { 4260, 90 }, { 4190, 85 }, { 4120, 80 }, { 4060, 75 }, { 4000, 70 },
-		{ 3950, 65 }, { 3900, 60 }, { 3860, 55 }, { 3820, 50 }, { 3795, 45 }, { 3775, 40 }, { 3755, 35 },
-		{ 3735, 30 }, { 3715, 25 }, { 3695, 20 }, { 3665, 15 }, { 3625, 10 }, { 3575, 5 }, { 3400, 0 },
-	};
+	const char *problem = NULL;
+	uint8_t rt = 0;
 
-	if (mv >= curve[0][0]) {
-		return 100;
+	if (usbin_channel < 0) {
+		return -1;
 	}
-	for (unsigned i = 1; i < sizeof(curve) / sizeof(curve[0]); i++) {
-		if (mv >= curve[i][0]) {
-			return curve[i][1] + (curve[i - 1][1] - curve[i][1]) * (mv - curve[i][0]) / (curve[i - 1][0] - curve[i][0]);
+	for (int tries = 0; tries < 3; tries++) {
+		hakios_spmi_lock();
+		problem = hakios_spmi_read(hakios_spmi_observer(&usbin_arb, (uint32_t)usbin_channel), USBIN_INT_RT_STS, &rt, 1);
+		hakios_spmi_unlock();
+		if (problem == NULL || strcmp(problem, SPMI_SAYS_DROPPED) != 0) {
+			break;
 		}
 	}
-	return 0;
+	return problem != NULL ? -1 : (rt & USBIN_PLUGIN) != 0;
+}
+
+static uint64_t
+vbat_now_ms(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+/* what the looks keep from one to the next (vbat_thread's alone) */
+struct vbat_looks {
+	int smoothed;                   /* uV, -1: no reading yet */
+	int shown;                      /* tenths of a percent, -1: nothing shown yet */
+	int cable;                      /* at the last look: 1, 0, -1 */
+	struct vbat_charge charge;
+	struct plug_watch watch;
+};
+
+/* One look at the battery: the cable, the voltage and the input current, and what iOS is told of them. */
+static void
+vbat_look(struct vbat_looks *v, unsigned tick)
+{
+	int cable = vbat_cable(), code = adc_convert(VBAT_SID, VBAT_CHANNEL), uv = adc_microvolts_div3(code);
+	int iin = adc_convert(VBAT_SID, IIN_CHANNEL), was = v->charge.charging, now, charging, estimate;
+	bool changed;
+	struct hakios_battery_state s;
+
+	if (cable < 0 && v->cable >= 0) {
+		cable = v->cable;               /* (a read that failed once: the cable as it was, not "not known" for a look) */
+	}
+	plug_watch_round(&v->watch, cable);
+	if (!(uv > 2500000 && uv < 4700000)) {
+		if (tick < 3 || tick % 30 == 0) {
+			say("vbat: no usable reading (code %d, %d uV)\n", code, uv);
+		}
+		return;
+	}
+	now = vbat_charging_now(cable, iin, iin_charging);
+	charging = vbat_charge_look(&v->charge, now, cable);
+	changed = cable != v->cable || charging != was;
+	/*
+	 * A slow average: the voltage dips with each burst of work. Begun anew when the cable or the charging changes: the
+	 * cell's voltage steps then (by what the charge current costs in its resistance), and that step is no burst.
+	 */
+	v->smoothed = v->smoothed < 0 || changed ? uv : (v->smoothed * 7 + uv) / 8;
+	/* (11-23) the curve is the cell's resting voltage; under iOS 27's load it reads lower: 3622 mV here when HyperOS's
+	 * fuel gauge said 28 % (= 3727 mV on the curve) -> vbat_load_mv (default 105) added before the curve, while the
+	 * battery gives charge (vbat_core.h): not while it charges, nor at a look that says it does before that is
+	 * believed (the cable just in: the cell already reads high) */
+	estimate = vbat_estimate_tenths(v->smoothed / 1000, (int)load_mv, charging || now);
+	v->shown = vbat_shown_tenths(v->shown, estimate, charging);
+	memset(&s, 0, sizeof(s));
+	s.size = sizeof(s);
+	s.percent_hundredths = v->shown * 10;
+	s.voltage_uv = v->smoothed;
+	s.temperature_hundredths = 2500;        /* not measured here */
+	s.present = 1;
+	s.external = cable != 0;                /* (not known: on the cable, as before) */
+	s.status = vbat_status(s.external, charging, v->shown);
+	hakios_battery_report(&s);
+	if (tick < 3 || tick % 30 == 0 || changed) {
+		int vph = adc_convert(VPH_SID, VPH_CHANNEL);
+
+		say("vbat: %d mV now (code %#x), %d mV smoothed: %d.%d %% shown (%d.%d %% from the voltage); cable %s, "
+		    "charger input code %#x: %s; system supply %d mV\n", uv / 1000, code, v->smoothed / 1000, v->shown / 10,
+		    v->shown % 10, estimate / 10, estimate % 10, cable > 0 ? "in" : cable == 0 ? "out" : "not known", iin,
+		    s.status == 1 ? "charging" : s.status == 2 ? "on the battery" : s.status == 3 ? "on a charger, not charging" :
+		    "full", adc_microvolts_div3(vph) / 1000);
+	}
+	v->cable = cable;
 }
 
 static void
 vbat_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	int smoothed = -1;
+	struct vbat_looks v = { .smoothed = -1, .shown = -1, .cable = -2, .charge = { .charging = -1 } };
 	uint8_t is[2] = { 0, 0 };
 
+	plug_watch_reset(&v.watch);
 	if (adc_read(0x04, is, 2) == NULL) {
 		say("vbat: %s: type %#x, subtype %#x; handshake %#x, status %#x\n", "the PMK8850's voltage ADC", is[0], is[1],
 		    adc_byte(ADC_HS), adc_byte(ADC_STATUS1));
 	}
 	for (unsigned tick = 0;; tick++) {
-		int code = adc_convert(VBAT_SID, VBAT_CHANNEL), uv = adc_microvolts_div3(code);
-
-		if (uv > 2500000 && uv < 4700000) {
-			struct hakios_battery_state s;
-
-			/* a slow average: the voltage dips with each burst of work */
-			smoothed = smoothed < 0 ? uv : (smoothed * 7 + uv) / 8;
-			memset(&s, 0, sizeof(s));
-			s.size = sizeof(s);
-			/* (11-23) the curve is the cell's resting voltage; under iOS 27's load it reads lower: 3622 mV here when HyperOS's
-			 * fuel gauge said 28 % (= 3727 mV on the curve) -> vbat_load_mv (default 105) added before the curve */
-			s.percent_hundredths = battery_percent(smoothed / 1000 + (int)load_mv) * 100;
-			s.voltage_uv = smoothed;
-			s.temperature_hundredths = 2500;        /* not measured here */
-			s.present = 1;
-			s.external = 1;                         /* these runs need the USB cable */
-			s.status = s.percent_hundredths >= 10000 ? 4 : 1;      /* (POWER_SUPPLY_STATUS_*: 1 charging, 4 full) */
-			hakios_battery_report(&s);
-			if (tick < 3 || tick % 30 == 0) {
-				/* (and the charger's input current channel, pmih010x_iin 0x17, and the system supply, PMK8850 0x8e: on 16.5,
-				 * charging from the computer, iin read codes 0xc00-0x1500 at 4389 mV -- whether charge goes in at all) */
-				int iin = adc_convert(VBAT_SID, 0x17), vph = adc_convert(1, 0x8e);
-
-				say("vbat: %d mV now (code %#x), %d mV smoothed: %d %%; charger input code %#x, system supply %d mV\n",
-				    uv / 1000, code, smoothed / 1000, s.percent_hundredths / 100, iin, adc_microvolts_div3(vph) / 1000);
+		vbat_look(&v, tick);
+		/* until the next look: the cable every CABLE_LOOK_MS, a change looked at at once, and again as the charger starts */
+		for (unsigned waited = 0; waited < VBAT_SECONDS * 1000; waited += CABLE_LOOK_MS) {
+			delay_for_interval(CABLE_LOOK_MS, NSEC_PER_MSEC);
+			if (usbin_channel >= 0 && (plug_watch_look(&v.watch, vbat_cable(), vbat_now_ms()) ||
+			    plug_watch_due(&v.watch, vbat_now_ms()))) {
+				break;
 			}
-		} else if (tick < 3 || tick % 30 == 0) {
-			say("vbat: no usable reading (code %d, %d uV)\n", code, uv);
 		}
-		delay_for_interval(VBAT_SECONDS, NSEC_PER_SEC);
 	}
+}
+
+/* the USB input among the second bus's channels, if it is the block the loader reads (a charger's, of the USB input) */
+static void
+vbat_find_usbin(void)
+{
+	if (!hakios_spmi_map_bus1(&usbin_arb)) {
+		say("vbat: the second SPMI bus is not to be read: whether the cable is in is not known (taken for in)\n");
+		return;
+	}
+	for (uint32_t n = 0; n < usbin_arb.channels; n++) {
+		if (SPMI_ID_OF(hakios_spmi_channel_map(&usbin_arb, n)) == USBIN_ID) {
+			uint8_t is[2] = { 0, 0 };
+			const char *problem;
+
+			hakios_spmi_lock();
+			problem = hakios_spmi_read(hakios_spmi_observer(&usbin_arb, n), USBIN_TYPE, is, 2);
+			hakios_spmi_unlock();
+			if (problem == NULL && is[0] == 0x02 && is[1] == USBIN_SUBTYPE_WANTED) {
+				usbin_channel = (int)n;
+				say("vbat: channel %u of the second bus is the charger's USB input: the cable is followed\n", n);
+				return;
+			}
+			say("vbat: the charger's USB input (channel %u of the second bus) is type %#x subtype %#x (%s): not read\n", n,
+			    is[0], is[1], problem != NULL ? problem : "not the USB input");
+			return;
+		}
+	}
+	say("vbat: no channel for the charger's USB input: whether the cable is in is not known (taken for in)\n");
 }
 
 void
@@ -244,6 +345,10 @@ hakios_vbat_init(void)
 	}
 	PE_parse_boot_argn("vbat_load_mv", &load_mv, sizeof(load_mv));
 	load_mv = load_mv > 400 ? 400 : load_mv;
+	/* vbat_iin_charging=CODE: the charger's input current code from which charge is taken to go in (vbat_core.h); 0: the
+	 * cable in is charging, as before 2026-12-14 */
+	PE_parse_boot_argn("vbat_iin_charging", &iin_charging, sizeof(iin_charging));
+	iin_charging = iin_charging > 0x7fff ? 0x7fff : iin_charging;
 	if (hakios_board()->spmi.core == 0 || hakios_board()->spmi.channels == 0) {
 		say("vbat: disabled: the SoC file's spmi { } does not say where the arbiter is\n");
 		return;
@@ -276,6 +381,7 @@ hakios_vbat_init(void)
 		say("vbat: the ADC's write channel cannot be mapped\n");
 		return;
 	}
+	vbat_find_usbin();
 	if (kernel_thread_start(vbat_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
