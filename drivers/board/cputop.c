@@ -78,6 +78,22 @@ cputop_cpus(uint64_t passed)
 	}
 	(void)hakios_cpu_run_on(-1);
 	hakios_tl("cputop: cpus (busy@MHz):%s\n", line);
+	{
+		/* (2026-12-14) retention waits each CPU took since the last look (osfmk/arm64/psci_smp.c psci_smp_idle) */
+		extern uint64_t psci_smp_deep_idles[];
+		extern int64_t psci_smp_deep_status;
+		static uint64_t deep_was[MAX_CPUS];
+
+		line[0] = '\0';
+		at = 0;
+		for (unsigned i = 0; i < topology->num_cpus && i < MAX_CPUS && at < (int)sizeof(line) - 1; i++) {
+			uint64_t now = psci_smp_deep_idles[i];
+
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %llu", now - deep_was[i]);
+			deep_was[i] = now;
+		}
+		hakios_tl("cputop: deep idle waits:%s (firmware refusal %lld)\n", line, psci_smp_deep_status);
+	}
 }
 
 static int
