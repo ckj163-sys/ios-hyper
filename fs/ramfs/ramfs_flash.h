@@ -20,6 +20,18 @@
  * commit's metadata) is free again only once the next commit is down. A crash at any point leaves
  * the last commit whole, so a mount finds the newest superblock whose stream checks out.
  *
+ * (2026-12-15) Deltas. Writing the whole tree every time cost the phone ~600 ms with the mount lock held
+ * (446,000 nodes, 92 MB of tree) every 15-20 s, for a handful of changed files: every process that touched
+ * /private/var meanwhile waited, and the storage took ~5 MB/s of writes at rest. Now a commit for the timer,
+ * sync(2) or dirty pages ("a delta") writes the records of the nodes changed since the last commit only
+ * (rm_changed, ramfs_mark in ramfs.c), in a stream whose first record (PREV) names the stream before it;
+ * its superblock is version 2. Every other commit (unmount, the run ending, the sysctl), and a delta that
+ * would make the chain longer than RF_MAX_DELTAS or its streams more than half the full one, is a full one
+ * as before (version 1: what an older kernel reads, so a store left by a clean end still mounts there).
+ * Mount reads the chain newest first and takes each node's newest record; what no directory names any
+ * longer (deleted since) is dropped by the pass that already drops unnamed nodes. Every stream of the chain
+ * stays in use until the next full commit; a delta frees, as before, only the blocks no node names now.
+ *
  * Mount: mount(2) data "flash=vblk" (QEMU: `mount ramfs flash=vblk /mnt`), or boot-arg var_flash=vblk
  * for the mount on /private/var. One flash mount at a time.
  *
@@ -37,6 +49,11 @@
 #define RF_FIRST        2                       /* blocks 0 and 1: the superblocks */
 #define RF_REC_NODE     0x45444f4eu             /* "NODE" */
 #define RF_REC_END      0x20444e45u             /* "END " */
+#define RF_REC_PREV     0x56455250u             /* "PREV": a delta's first record, the stream before it */
+#define RF_VERSION_DELTA 2                      /* a superblock whose stream is a delta */
+#define RF_MAX_DELTAS   128                     /* deltas after a full commit, at most */
+#define RF_KIND_FULL    1
+#define RF_KIND_DELTA   2
 
 /* (RAMFS_BLKS(node), in ramfs.c: the slots' block numbers, after their pages in one allocation) */
 
@@ -110,6 +127,21 @@ struct rf_run_rec {
 	uint64_t count;
 };
 
+/* a stream: where it starts, its blocks, bytes and sum, its node records, the commit that wrote it */
+struct rf_desc {
+	uint64_t head;
+	uint64_t count;
+	uint64_t bytes;
+	uint64_t sum;
+	uint64_t nodes;
+	uint64_t gen;
+};
+struct rf_prev_rec {
+	uint32_t       magic;           /* RF_REC_PREV */
+	uint32_t       kind;            /* the stream before: RF_KIND_FULL or RF_KIND_DELTA */
+	struct rf_desc d;
+};
+
 struct ramfs_flash {
 	const char *kind;
 	int         dev;                /* RF_DEV_* */
@@ -121,11 +153,15 @@ struct ramfs_flash {
 	uint64_t    words;
 	uint64_t   *map;                /* blocks in use (the last commit's, and what is written since) */
 	uint64_t   *pend;               /* in use until the next commit is down, then free */
-	uint64_t   *meta[2];            /* the stream of commit gen, in meta[gen & 1] */
+	uint64_t   *meta[2];            /* [0]: the streams of the chain (the full one and its deltas); [1]: the one being written */
+	struct rf_desc newest;          /* the chain: its newest stream, */
+	struct rf_desc full;            /* its full one, */
+	uint32_t    ndeltas;            /* how many deltas after it, */
+	uint64_t    delta_blocks;       /* and their blocks together */
 	uint64_t    used;               /* bits of map */
 	uint64_t    cursor;
 	uint64_t    gen;                /* the last commit down */
-	uint64_t    last_meta;          /* blocks the last stream took */
+	uint64_t    last_meta;          /* blocks the chain's streams take */
 	uint64_t    dirty_max;          /* dirty pages at which a writer commits */
 	void       *scratch;            /* a page for reads that are not a whole page, under the mount lock */
 	void       *mbuf;               /* the stream's block being written or read */
@@ -231,7 +267,7 @@ rf_alloc(struct ramfs_flash *f, bool meta)
 				}
 				rf_set(f->map, b);
 				if (meta) {
-					rf_set(f->meta[(f->gen + 1) & 1], b);
+					rf_set(f->meta[1], b);
 				}
 				f->used++;
 				f->cursor = b + 1;
@@ -438,7 +474,7 @@ rf_put(struct rf_stream *s, const void *src, size_t n)
 }
 
 static int
-rf_get(struct rf_stream *s, void *dst, size_t n, const struct rf_super *sb)
+rf_get(struct rf_stream *s, void *dst, size_t n, const struct rf_desc *sb)
 {
 	uint8_t *p = dst;
 
@@ -451,7 +487,7 @@ rf_get(struct rf_stream *s, void *dst, size_t n, const struct rf_super *sb)
 		if (s->pos == s->hdr->len) {
 			uint64_t next = s->hdr->next;
 
-			if (next == 0 || s->count >= sb->meta_count) {
+			if (next == 0 || s->count >= sb->count) {
 				return s->error = EIO;
 			}
 			s->blk = next;
@@ -475,6 +511,22 @@ rf_get(struct rf_stream *s, void *dst, size_t n, const struct rf_super *sb)
 	s->sum = rf_sum(s->sum, dst, (size_t)(p - (uint8_t *)dst));
 	s->bytes += (uint64_t)(p - (uint8_t *)dst);
 	return 0;
+}
+
+/* n bytes of the stream read and not kept (a record an older stream has, which a newer one replaced) */
+static int
+rf_skip(struct rf_stream *s, uint64_t n, const struct rf_desc *d)
+{
+	uint8_t tmp[256];
+	int error = 0;
+
+	while (n > 0 && error == 0) {
+		size_t k = (size_t)MIN(n, (uint64_t)sizeof(tmp));
+
+		error = rf_get(s, tmp, k, d);
+		n -= k;
+	}
+	return error;
 }
 
 /* ---- commit ---- */
@@ -589,6 +641,7 @@ rf_batch_down(struct ramfs_mount *rm, uint64_t first, uint32_t n, uint64_t *page
 			rf_unref(f, b[i]);
 		}
 		b[i] = first + k;
+		ramfs_mark(node);               /* (its record names the new block) */
 		ramfs_page_free(node->rn_pages[i]);
 		node->rn_pages[i] = NULL;
 		node->rn_nalloc--;
@@ -600,60 +653,87 @@ rf_batch_down(struct ramfs_mount *rm, uint64_t first, uint32_t n, uint64_t *page
 	return 0;
 }
 
+/* whether a commit is a full one (every node) rather than a delta (the changed ones): see the top of this file */
+static bool
+rf_full_wanted(struct ramfs_flash *f, const char *why)
+{
+	return f->newest.gen == 0 || f->ndeltas >= RF_MAX_DELTAS || f->delta_blocks > f->full.count / 2 ||
+	    (strcmp(why, "timer") != 0 && strcmp(why, "sync") != 0 && strcmp(why, "dirty pages") != 0);
+}
+
+/* the nodes a commit goes through: every one (`all`, by the hash's chains from *h), or the changed ones */
+static struct ramfs_node *
+rf_next_node(struct ramfs_mount *rm, bool all, struct ramfs_node *node, uint32_t *h)
+{
+	if (!all) {
+		return node == NULL ? TAILQ_FIRST(&rm->rm_changed) : TAILQ_NEXT(node, rn_clink);
+	}
+	node = node == NULL ? NULL : node->rn_hnext;
+	while (node == NULL && *h < RAMFS_HASH_SIZE) {
+		node = rm->rm_hash[(*h)++];
+	}
+	return node;
+}
+
 /* Everything changed since the last commit, down. The mount lock is held (and kept throughout). */
 static int
 ramfs_flash_commit_locked(struct ramfs_mount *rm, const char *why)
 {
 	struct ramfs_flash *f = rm->rm_flash;
+	struct ramfs_node *node;
 	struct rf_stream s;
 	struct rf_super *sb;
+	struct rf_desc d;
 	uint64_t t0 = mach_absolute_time(), t1, pages = 0, nodes = 0, ns, io_abs = 0, io_ns;
-	uint32_t end = RF_REC_END;
-	int error = 0, cur;
+	uint32_t end = RF_REC_END, h;
+	bool full;
+	int error = 0;
 
 	if (f == NULL || (!rm->rm_dirty && rm->rm_fdirty == 0)) {
 		return 0;
 	}
-	cur = (int)((f->gen + 1) & 1);
+	full = rf_full_wanted(f, why);
 
-	/* 1. the dirty pages, to fresh blocks: runs of neighbouring blocks a request each */
+	/*
+	 * 1. the dirty pages, to fresh blocks: runs of neighbouring blocks a request each. A delta looks at the changed
+	 * nodes only: a node with a page in memory is one (ramfs_store marks it, and a commit's pages are all given back).
+	 */
 	{
 		uint64_t first = 0;
 		uint32_t n = 0;
 
-		for (uint32_t h = 0; h < RAMFS_HASH_SIZE && !error; h++) {
-			for (struct ramfs_node *node = rm->rm_hash[h]; node != NULL && !error; node = node->rn_hnext) {
-				if (node->rn_type != VREG || node->rn_nalloc == 0) {
+		h = 0;
+		for (node = rf_next_node(rm, full, NULL, &h); node != NULL && !error; node = rf_next_node(rm, full, node, &h)) {
+			if (node->rn_type != VREG || node->rn_nalloc == 0) {
+				continue;
+			}
+			for (uint64_t i = 0; i < node->rn_nslots && !error; i++) {
+				uint64_t nb;
+
+				if (node->rn_pages[i] == NULL) {
 					continue;
 				}
-				for (uint64_t i = 0; i < node->rn_nslots && !error; i++) {
-					uint64_t nb;
-
-					if (node->rn_pages[i] == NULL) {
-						continue;
-					}
-					nb = rf_alloc(f, false);
-					if (nb == 0) {
-						error = ENOSPC;
+				nb = rf_alloc(f, false);
+				if (nb == 0) {
+					error = ENOSPC;
+					break;
+				}
+				if (n != 0 && (nb != first + n || n == RF_BATCH)) {
+					error = rf_batch_down(rm, first, n, &pages, &io_abs);
+					n = 0;
+					if (error) {
+						rf_clr(f->map, nb);
+						f->used--;
 						break;
 					}
-					if (n != 0 && (nb != first + n || n == RF_BATCH)) {
-						error = rf_batch_down(rm, first, n, &pages, &io_abs);
-						n = 0;
-						if (error) {
-							rf_clr(f->map, nb);
-							f->used--;
-							break;
-						}
-					}
-					if (n == 0) {
-						first = nb;
-					}
-					memcpy(f->batch + (size_t)n * RF_BSIZE, node->rn_pages[i], RF_BSIZE);
-					f->ents[n].node = node;
-					f->ents[n].index = i;
-					n++;
 				}
+				if (n == 0) {
+					first = nb;
+				}
+				memcpy(f->batch + (size_t)n * RF_BSIZE, node->rn_pages[i], RF_BSIZE);
+				f->ents[n].node = node;
+				f->ents[n].index = i;
+				n++;
 			}
 		}
 		if (!error) {
@@ -666,17 +746,25 @@ ramfs_flash_commit_locked(struct ramfs_mount *rm, const char *why)
 		}
 	}
 
-	/* 2. the tree: every node still named somewhere */
+	/* 2. the tree: every node still named somewhere (full), or the changed ones after the chain's newest stream */
 	if (!error) {
 		rf_w_begin(&s, f);
-		for (uint32_t h = 0; h < RAMFS_HASH_SIZE; h++) {
-			for (struct ramfs_node *node = rm->rm_hash[h]; node != NULL; node = node->rn_hnext) {
-				if (node->rn_nlink == 0 && node != rm->rm_root) {
-					continue;
-				}
-				rf_put_node(&s, node);
-				nodes++;
+		if (!full) {
+			struct rf_prev_rec prev;
+
+			bzero(&prev, sizeof(prev));
+			prev.magic = RF_REC_PREV;
+			prev.kind = f->ndeltas == 0 ? RF_KIND_FULL : RF_KIND_DELTA;
+			prev.d = f->newest;
+			rf_put(&s, &prev, sizeof(prev));
+		}
+		h = 0;
+		for (node = rf_next_node(rm, full, NULL, &h); node != NULL; node = rf_next_node(rm, full, node, &h)) {
+			if (node->rn_nlink == 0 && node != rm->rm_root) {
+				continue;
 			}
+			rf_put_node(&s, node);
+			nodes++;
 		}
 		rf_put(&s, &end, sizeof(end));
 		rf_w_block(&s, 0);
@@ -691,7 +779,7 @@ ramfs_flash_commit_locked(struct ramfs_mount *rm, const char *why)
 		sb = f->scratch;
 		bzero(sb, RF_BSIZE);
 		sb->magic = RF_MAGIC;
-		sb->version = RF_VERSION;
+		sb->version = full ? RF_VERSION : RF_VERSION_DELTA;
 		sb->bsize = RF_BSIZE;
 		sb->gen = f->gen + 1;
 		sb->nblocks = f->nblocks;
@@ -715,33 +803,55 @@ ramfs_flash_commit_locked(struct ramfs_mount *rm, const char *why)
 	}
 
 	if (error) {
-		/* this commit's stream is no one's: its blocks free again; the last commit stands */
+		/* this commit's stream is no one's: its blocks free again; the last commit stands (its changed nodes stay listed) */
 		for (uint64_t w = 0; w < f->words; w++) {
-			f->map[w] &= ~f->meta[cur][w];
-			f->meta[cur][w] = 0;
+			f->map[w] &= ~f->meta[1][w];
+			f->meta[1][w] = 0;
 		}
 		rf_recount(f);
 		printf("ramfs-flash: commit (%s) FAILED: %d -- generation %llu stands\n", why, error, f->gen);
 		return error;
 	}
 
-	/* down: what the last commit named and this one does not is free */
+	/*
+	 * down: what no node names now is free (pend); after a full commit, the old chain's streams too. A delta's
+	 * stream joins the chain's.
+	 */
 	for (uint64_t w = 0; w < f->words; w++) {
-		f->map[w] &= ~(f->pend[w] | f->meta[cur ^ 1][w]);
+		f->map[w] &= ~(f->pend[w] | (full ? f->meta[0][w] : 0));
+		f->meta[0][w] = full ? f->meta[1][w] : (f->meta[0][w] | f->meta[1][w]);
+		f->meta[1][w] = 0;
 		f->pend[w] = 0;
-		f->meta[cur ^ 1][w] = 0;
 	}
 	rf_recount(f);
+	d.head = s.head;
+	d.count = s.count;
+	d.bytes = s.bytes;
+	d.sum = s.sum;
+	d.nodes = nodes;
+	d.gen = f->gen + 1;
 	f->gen++;
-	f->last_meta = s.count;
+	f->newest = d;
+	if (full) {
+		f->full = d;
+		f->ndeltas = 0;
+		f->delta_blocks = 0;
+	} else {
+		f->ndeltas++;
+		f->delta_blocks += s.count;
+	}
+	f->last_meta = f->full.count + f->delta_blocks;
 	f->commits++;
 	rm->rm_dirty = false;
+	while ((node = TAILQ_FIRST(&rm->rm_changed)) != NULL) {
+		ramfs_unmark(node);
+	}
 	t1 = mach_absolute_time();
 	absolutetime_to_nanoseconds(t1 - t0, &ns);
 	absolutetime_to_nanoseconds(io_abs, &io_ns);
-	printf("ramfs-flash: commit %llu (%s): %llu pages (writes %llu ms), %llu nodes, %llu KB of tree in %llu blocks, "
-	    "%llu ms; %llu of %llu blocks used\n", f->gen, why, pages, io_ns / 1000000, nodes, s.bytes / 1024, s.count,
-	    ns / 1000000, f->used, f->nblocks);
+	printf("ramfs-flash: commit %llu (%s, %s): %llu pages (writes %llu ms), %llu nodes, %llu KB of tree in %llu blocks, "
+	    "%llu ms; %llu of %llu blocks used\n", f->gen, why, full ? "full" : "delta", pages, io_ns / 1000000, nodes,
+	    s.bytes / 1024, s.count, ns / 1000000, f->used, f->nblocks);
 	return 0;
 }
 
@@ -818,7 +928,8 @@ rf_read_super(struct ramfs_flash *f, uint64_t slot, struct rf_super *out, bool *
 		return ENOENT;
 	}
 	*seen = true;
-	if (sb->sum != rf_sum(RF_SUM0, sb, offsetof(struct rf_super, sum)) || sb->version != RF_VERSION ||
+	if (sb->sum != rf_sum(RF_SUM0, sb, offsetof(struct rf_super, sum)) ||
+	    (sb->version != RF_VERSION && sb->version != RF_VERSION_DELTA) ||
 	    sb->bsize != RF_BSIZE || sb->nblocks > f->nblocks || sb->meta_head < RF_FIRST ||
 	    sb->meta_head >= f->nblocks || (sb->gen & 1) != slot) {
 		printf("ramfs-flash: superblock %llu is damaged\n", slot);
@@ -879,13 +990,18 @@ rf_lookup(struct ramfs_mount *rm, uint64_t ino)
 	return node;
 }
 
+/*
+ * The next record of the stream. A node's newest record is the first read (the chain is read newest first):
+ * one already there (the root once read) is read past, not taken.
+ */
 static int
-rf_get_node(struct rf_stream *s, struct ramfs_mount *rm, const struct rf_super *sb, uint32_t *magic)
+rf_get_node(struct rf_stream *s, struct ramfs_mount *rm, const struct rf_desc *sb, uint32_t *magic, bool *root_read)
 {
 	struct ramfs_flash *f = rm->rm_flash;
 	struct rf_node_rec r;
 	struct ramfs_node *node;
 	char name[RAMFS_MAX_NAME + 1];
+	bool take;
 	int error;
 
 	if ((error = rf_get(s, magic, sizeof(*magic), sb)) != 0) {
@@ -901,15 +1017,54 @@ rf_get_node(struct rf_stream *s, struct ramfs_mount *rm, const struct rf_super *
 	if ((error = rf_get(s, (uint8_t *)&r + sizeof(uint32_t), sizeof(r) - sizeof(uint32_t), sb)) != 0) {
 		return error;
 	}
-	if (r.ino < RAMFS_ROOT_INO || r.ino >= sb->next_ino ||
+	if (r.ino < RAMFS_ROOT_INO || r.ino >= rm->rm_next_ino ||
 	    (r.type != VREG && r.type != VDIR && r.type != VLNK && r.type != VSOCK && r.type != VFIFO) ||
-	    (r.ino == RAMFS_ROOT_INO) != (r.type == VDIR && rf_lookup(rm, r.ino) == rm->rm_root) ||
-	    (r.ino != RAMFS_ROOT_INO && rf_lookup(rm, r.ino) != NULL) ||
+	    (r.ino == RAMFS_ROOT_INO && r.type != VDIR) ||
 	    (r.type == VLNK && r.size > MAXPATHLEN) || (r.type == VREG && r.size > RAMFS_MAX_FILE)) {
 		return EIO;
 	}
+	take = r.ino == RAMFS_ROOT_INO ? !*root_read : rf_lookup(rm, r.ino) == NULL;
+	if (!take) {
+		/* (a newer stream had this node: its record read past, checked as far as its lengths go) */
+		if (r.type == VLNK && (error = rf_skip(s, r.size, sb)) != 0) {
+			return error;
+		}
+		for (uint32_t i = 0; i < r.nxattr; i++) {
+			struct rf_xattr_rec x;
+
+			if ((error = rf_get(s, &x, sizeof(x), sb)) != 0) {
+				return error;
+			}
+			if (x.namelen == 0 || x.namelen > XATTR_MAXNAMELEN || x.size > RAMFS_MAX_XATTR) {
+				return EIO;
+			}
+			if ((error = rf_skip(s, (uint64_t)x.namelen + x.size, sb)) != 0) {
+				return error;
+			}
+		}
+		for (uint64_t i = 0; (r.type == VDIR || r.type == VREG) && i < r.nitems; i++) {
+			if (r.type == VDIR) {
+				struct rf_dirent_rec d;
+
+				if ((error = rf_get(s, &d, sizeof(d), sb)) != 0) {
+					return error;
+				}
+				if (d.namelen == 0 || d.namelen > RAMFS_MAX_NAME || (error = rf_skip(s, d.namelen, sb)) != 0) {
+					return error ? error : EIO;
+				}
+			} else {
+				struct rf_run_rec run;
+
+				if ((error = rf_get(s, &run, sizeof(run), sb)) != 0) {
+					return error;
+				}
+			}
+		}
+		return 0;
+	}
 	if (r.ino == RAMFS_ROOT_INO) {
 		node = rm->rm_root;
+		*root_read = true;
 	} else {
 		node = ramfs_node_alloc(rm, (enum vtype)r.type, NULL);
 		node->rn_ino = r.ino;
@@ -1022,59 +1177,131 @@ rf_get_node(struct rf_stream *s, struct ramfs_mount *rm, const struct rf_super *
 	return 0;
 }
 
-/* the tree of superblock `sb` into the (empty) mount; ENOENT etc. leave it empty again */
+/*
+ * One stream of the chain into the mount: its records (each node's newest, the chain being read newest first),
+ * then its own blocks marked in use -- before any older stream's records, which may name a block since given to
+ * a newer stream. A delta's first record says which stream came before it (*prev).
+ */
 static int
-rf_load(struct ramfs_mount *rm, const struct rf_super *sb)
+rf_load_stream(struct ramfs_mount *rm, const struct rf_desc *d, bool delta, struct rf_prev_rec *prev, bool *root_read)
 {
 	struct ramfs_flash *f = rm->rm_flash;
 	struct rf_stream s;
 	uint32_t magic = 0;
-	uint64_t records = 0, orphans = 0, cut;
+	uint64_t records = 0;
 	int error;
 
 	bzero(&s, sizeof(s));
 	s.f = f;
 	s.hdr = f->mbuf;
 	s.sum = RF_SUM0;
-	s.blk = sb->meta_head;
+	s.blk = d->head;
 	s.count = 1;
-	error = rf_io(f, sb->meta_head, f->mbuf, false);
-	if (!error && (s.hdr->magic != RF_MMAGIC || s.hdr->gen != sb->gen || s.hdr->seq != 0 || s.hdr->len > RF_MPAY)) {
+	if (d->head < RF_FIRST || d->head >= f->nblocks || d->count == 0) {
+		return EIO;
+	}
+	error = rf_io(f, d->head, f->mbuf, false);
+	if (!error && (s.hdr->magic != RF_MMAGIC || s.hdr->gen != d->gen || s.hdr->seq != 0 || s.hdr->len > RF_MPAY)) {
 		error = EIO;
 	}
-	bzero(f->map, f->words * 8);
-	rf_set(f->map, 0);
-	rf_set(f->map, 1);
-	rm->rm_next_ino = sb->next_ino;
+	if (!error && delta) {
+		error = rf_get(&s, prev, sizeof(*prev), d);
+		if (!error && (prev->magic != RF_REC_PREV || (prev->kind != RF_KIND_FULL && prev->kind != RF_KIND_DELTA) ||
+		    prev->d.gen >= d->gen || prev->d.gen == 0)) {
+			error = EIO;
+		}
+	}
 	while (!error) {
-		error = rf_get_node(&s, rm, sb, &magic);
+		error = rf_get_node(&s, rm, d, &magic, root_read);
 		if (!error && magic == RF_REC_END) {
 			break;
 		}
 		records++;
 	}
-	if (!error && (s.sum != sb->meta_sum || s.bytes != sb->meta_bytes || s.count != sb->meta_count ||
-	    records != sb->nodes)) {
+	if (!error && (s.sum != d->sum || s.bytes != d->bytes || s.count != d->count || records != d->nodes)) {
 		error = EIO;
 	}
 	if (error) {
-		printf("ramfs-flash: the tree of generation %llu does not read back (%d, %llu records)\n", sb->gen, error,
+		printf("ramfs-flash: the stream of generation %llu does not read back (%d, %llu records)\n", d->gen, error,
 		    records);
-		rf_drop_all(rm);
-		rm->rm_next_ino = RAMFS_ROOT_INO + 1;
 		return error;
 	}
-	/* the stream's own blocks: in use until the next commit is down */
-	for (uint64_t b = sb->meta_head, n = 0; n < sb->meta_count; n++) {
+	/* the stream's own blocks: in use while the chain is */
+	for (uint64_t b = d->head, n = 0; n < d->count; n++) {
+		if (rf_test(f->map, b)) {
+			printf("ramfs-flash: block %llu of the stream of generation %llu is named twice\n", b, d->gen);
+			return EIO;
+		}
 		rf_set(f->map, b);
-		rf_set(f->meta[sb->gen & 1], b);
-		if (n + 1 < sb->meta_count) {
+		rf_set(f->meta[0], b);
+		if (n + 1 < d->count) {
 			if (rf_io(f, b, f->mbuf, false) != 0) {
-				break;
+				return EIO;
 			}
 			b = ((struct rf_mhdr *)f->mbuf)->next;
+			if (b < RF_FIRST || b >= f->nblocks) {
+				return EIO;
+			}
 		}
 	}
+	return 0;
+}
+
+/* the tree of superblock `sb` (its chain: deltas, newest first, then the full stream) into the (empty) mount */
+static int
+rf_load(struct ramfs_mount *rm, const struct rf_super *sb)
+{
+	struct ramfs_flash *f = rm->rm_flash;
+	struct rf_desc d = {
+		.head = sb->meta_head, .count = sb->meta_count, .bytes = sb->meta_bytes, .sum = sb->meta_sum,
+		.nodes = sb->nodes, .gen = sb->gen,
+	};
+	struct rf_prev_rec prev;
+	bool delta = sb->version == RF_VERSION_DELTA, root_read = false;
+	uint64_t orphans = 0, cut, nodes, delta_blocks = 0, meta_bytes = 0;
+	uint32_t ndeltas = 0;
+	int error = 0;
+
+	bzero(f->map, f->words * 8);
+	bzero(f->meta[0], f->words * 8);
+	bzero(f->meta[1], f->words * 8);
+	rf_set(f->map, 0);
+	rf_set(f->map, 1);
+	rm->rm_next_ino = sb->next_ino;
+	f->newest = d;
+	for (;;) {
+		error = rf_load_stream(rm, &d, delta, &prev, &root_read);
+		if (error) {
+			break;
+		}
+		meta_bytes += d.bytes;
+		if (!delta) {
+			break;
+		}
+		ndeltas++;
+		delta_blocks += d.count;
+		if (ndeltas > RF_MAX_DELTAS) {
+			printf("ramfs-flash: the chain of generation %llu is longer than %u deltas\n", sb->gen, RF_MAX_DELTAS);
+			error = EIO;
+			break;
+		}
+		delta = prev.kind == RF_KIND_DELTA;
+		d = prev.d;
+	}
+	if (!error && !root_read) {
+		error = EIO;                    /* (every full stream has the root) */
+	}
+	if (error) {
+		printf("ramfs-flash: the tree of generation %llu does not read back (%d)\n", sb->gen, error);
+		rf_drop_all(rm);
+		rm->rm_next_ino = RAMFS_ROOT_INO + 1;
+		bzero(&f->newest, sizeof(f->newest));
+		return error;
+	}
+	f->full = d;
+	f->ndeltas = ndeltas;
+	f->delta_blocks = delta_blocks;
+	nodes = rm->rm_nodes;
 
 	/* every entry to its node; a file's links counted again; a directory's parent */
 	for (uint32_t h = 0; h < RAMFS_HASH_SIZE; h++) {
@@ -1107,7 +1334,7 @@ rf_load(struct ramfs_mount *rm, const struct rf_super *sb)
 	}
 	rm->rm_root->rn_parent = rm->rm_root;
 
-	/* what nothing names (a directory without a parent, then a file without a link): gone */
+	/* what nothing names (a directory without a parent, then a file without a link): gone (deleted since its record) */
 	do {
 		cut = 0;
 		for (uint32_t h = 0; h < RAMFS_HASH_SIZE; h++) {
@@ -1146,11 +1373,13 @@ rf_load(struct ramfs_mount *rm, const struct rf_super *sb)
 			}
 		}
 	}
+	/* (what the dropped nodes gave back is free once the next commit is down, as any other block no node names) */
 	rf_recount(f);
 	f->gen = sb->gen;
-	f->last_meta = sb->meta_count;
-	printf("ramfs-flash: generation %llu back: %llu nodes (%llu without a name dropped), %llu KB of tree, "
-	    "%llu of %llu blocks used\n", sb->gen, records - orphans, orphans, sb->meta_bytes / 1024, f->used, f->nblocks);
+	f->last_meta = f->full.count + f->delta_blocks;
+	printf("ramfs-flash: generation %llu back: %llu nodes (%llu without a name dropped), %llu KB of tree in %u "
+	    "delta(s) and a full stream, %llu of %llu blocks used\n", sb->gen, nodes - orphans, orphans, meta_bytes / 1024,
+	    ndeltas, f->used, f->nblocks);
 	return 0;
 }
 
@@ -1232,6 +1461,13 @@ ramfs_flash_open(struct ramfs_mount *rm, const char *kind)
 		}
 		error = rf_load(rm, &sb[pick]);
 		if (error == 0) {
+			struct ramfs_node *node;
+
+			/* (the nodes the load made marked themselves: nothing has changed since this commit) */
+			while ((node = TAILQ_FIRST(&rm->rm_changed)) != NULL) {
+				ramfs_unmark(node);
+			}
+			rm->rm_dirty = false;
 			break;
 		}
 		ok[pick] = false;               /* the older one, then */

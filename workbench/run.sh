@@ -178,6 +178,23 @@ for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test load
 	fi
 done
 
+# /private/var's store on flash (fs/ramfs/ramfs_flash.h) with ramfs.c's nodes and their helpers, cut out of the real
+# file (from RAMFS_MAX_NAME to the include of ramfs_flash.h); its own kernel includes are empty files here. On the host,
+# under the sanitizers: commits full and delta, power lost at a random write, the chain's limits
+if ! outdated ramfs_flash_test; then
+	mkdir -p "$WORK/ramfs/stub/kern" "$WORK/ramfs/stub/sys"
+	: > "$WORK/ramfs/stub/kern/thread.h"
+	: > "$WORK/ramfs/stub/sys/sysctl.h"
+	sed -n '/^#define RAMFS_MAX_NAME/,/^#include "ramfs_flash.h"/p' "$HERE/../fs/ramfs/ramfs.c" | sed '$d' > "$WORK/ramfs/ramfs_nodes.inc"
+	echo "== ramfs_flash_test (host${SANITIZE[0]:+, sanitizers})"
+	if "$CC" -std=gnu11 -Wall -Wextra -O1 "${SANITIZE[@]}" -I"$WORK/ramfs/stub" -I"$WORK/ramfs" -I"$HERE/../fs/ramfs" \
+	    "$HERE/ramfs_flash_test.c" -o "$WORK/ramfs_flash_test"; then
+		scenarios "" "$WORK/ramfs_flash_test"
+	else
+		failed=1
+	fi
+fi
+
 # plain C without the fake kernel, a scenario a process, on the host under the sanitizers and under qemu-aarch64 as the
 # drivers' tests are, with the maths library: the cameras' picture processor of Darwin's capture device
 # (components/camera/src/camera_isp.c) as libhakios-media builds it, and the WPA2 handshake of the Wi-Fi driver's object

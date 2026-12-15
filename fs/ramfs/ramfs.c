@@ -123,6 +123,10 @@ struct ramfs_node {
 
 	TAILQ_HEAD(, ramfs_xattr) rn_xattrs;
 	size_t              rn_xattr_bytes;     /* their names and values: charged to the mount's pages */
+
+	/* (flash mounts) on rm_changed: changed since the last commit, so the next one writes its record */
+	TAILQ_ENTRY(ramfs_node) rn_clink;
+	bool                rn_changed;
 };
 #define RAMFS_N_CREATING        0x1         /* a thread is in vnode_create() for this node */
 #define RAMFS_N_WANTED          0x2         /* somebody sleeps on the node */
@@ -141,6 +145,8 @@ struct ramfs_mount {
 	struct ramfs_flash *rm_flash;           /* (popsicle) kept on a block device: ramfs_flash.h; NULL in memory only */
 	bool                rm_dirty;           /* something changed since the last commit */
 	uint64_t            rm_fdirty;          /* file pages in memory, all newer than their blocks (flash mounts) */
+	TAILQ_HEAD(, ramfs_node) rm_changed;    /* the nodes changed since the last commit (ramfs_mark) */
+	uint64_t            rm_nchanged;
 };
 
 struct ramfs_flash;
@@ -168,6 +174,35 @@ extern int(**ramfs_fifoop_p)(void *);
 /* ------------------------------------------------------------------------ */
 /* Nodes                                                                    */
 
+/*
+ * (2026-12-15) Something of the node that a commit writes has changed (its attributes, extended attributes,
+ * entries, size, pages or their blocks): on the mount's list, whose records the next commit writes. A commit
+ * that writes only these (ramfs_flash.h, "a delta") is what keeps a commit of a few changed files from writing
+ * every node there is. The mount lock is held.
+ */
+static void
+ramfs_mark(struct ramfs_node *node)
+{
+	struct ramfs_mount *rm = node->rn_mount;
+
+	rm->rm_dirty = true;
+	if (!node->rn_changed) {
+		TAILQ_INSERT_TAIL(&rm->rm_changed, node, rn_clink);
+		node->rn_changed = true;
+		rm->rm_nchanged++;
+	}
+}
+
+static void
+ramfs_unmark(struct ramfs_node *node)
+{
+	if (node->rn_changed) {
+		TAILQ_REMOVE(&node->rn_mount->rm_changed, node, rn_clink);
+		node->rn_changed = false;
+		node->rn_mount->rm_nchanged--;
+	}
+}
+
 static struct ramfs_node *
 ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap)
 {
@@ -189,6 +224,7 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
 	TAILQ_INIT(&node->rn_entries);
 	TAILQ_INIT(&node->rn_xattrs);
 	lck_rw_init(&node->rn_io_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
+	ramfs_mark(node);                       /* (new: its record is the next commit's) */
 
 	if (vap != NULL) {
 		if (VATTR_IS_ACTIVE(vap, va_mode)) {
@@ -424,6 +460,9 @@ ramfs_free_pages(struct ramfs_node *node, uint64_t from)
 {
 	struct ramfs_mount *rm = node->rn_mount;
 
+	if (from < node->rn_nslots) {
+		ramfs_mark(node);
+	}
 	for (uint64_t i = from; i < node->rn_nslots; i++) {
 		if (node->rn_pages[i] != NULL) {
 			ramfs_page_free(node->rn_pages[i]);
@@ -518,6 +557,7 @@ ramfs_node_free(struct ramfs_node *node)
 		kfree_data(node->rn_target, node->rn_size + 1);
 	}
 	node->rn_mount->rm_nodes--;
+	ramfs_unmark(node);                     /* (last: freeing its pages above marked it) */
 	lck_rw_destroy(&node->rn_io_lock, &ramfs_lck_grp);
 	kfree_type(struct ramfs_node, node);
 }
@@ -529,7 +569,7 @@ ramfs_touch(struct ramfs_node *node, bool modified)
 
 	nanotime(&now);
 	node->rn_ctime = now;
-	node->rn_mount->rm_dirty = true;        /* (a flash mount commits it) */
+	ramfs_mark(node);                       /* (a flash mount commits it) */
 	if (modified) {
 		node->rn_mtime = now;
 	}
@@ -813,6 +853,7 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 	if (off + len > node->rn_size) {
 		node->rn_size = off + len;
 	}
+	ramfs_mark(node);
 	return 0;
 }
 
@@ -1500,6 +1541,7 @@ ramfs_setattr(struct vnop_setattr_args *ap)
 	if (VATTR_IS_ACTIVE(vap, va_change_time)) {
 		node->rn_ctime = vap->va_change_time;
 		VATTR_SET_SUPPORTED(vap, va_change_time);
+		ramfs_mark(node);
 	} else {
 		ramfs_touch(node, false);
 	}
@@ -2282,6 +2324,7 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, __unused vfs_c
 	rm->rm_max_pages = (max_mem / 2) / PAGE_SIZE;
 
 	rm->rm_hash = kalloc_type(struct ramfs_node *, RAMFS_HASH_SIZE, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	TAILQ_INIT(&rm->rm_changed);
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
 	rm->rm_root->rn_ino = RAMFS_ROOT_INO;
 	ramfs_hash_insert(rm, rm->rm_root);

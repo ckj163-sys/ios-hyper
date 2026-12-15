@@ -1488,11 +1488,12 @@ static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned idle = 0, idle_looks;
-	uint32_t poll_us = 8000, latency = 0, reads = 0;
-	uint64_t before = 0, reading = 0;
+	uint32_t poll_us = 8000, latency = 0, reads = 0, rear_quiet = 1;
+	uint64_t before = 0, reading = 0, last_active = 0, last_forced = 0;
 
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
+	PE_parse_boot_argn("rear_quiet", &rear_quiet, sizeof(rear_quiet));
 	if (poll_us < 250 || poll_us > 100000) {
 		poll_us = 8000;
 	}
@@ -1574,12 +1575,22 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    done ? "acknowledged" : "NOT ACKNOWLEDGED");
 		}
 	}
+	last_active = micros_now();
 	for (unsigned tick = 1; !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST); tick++) {
 		uint64_t looked = micros_now(), read_at;
+		/*
+		 * (2026-12-15) The rear screen untouched for 2 s: its line looked at a third as often and a report read
+		 * regardless once a second, not every 80 ms. That read is ~0.8 ms of SPI, 12 a second: about 1 % of a core
+		 * with the phone at rest, and 125 wake-ups a second for the line. A touch's line (or a report the read
+		 * finds) brings the fast looks back at once; the first touch after a quiet spell is seen within 24 ms
+		 * instead of 8. The main screen's controller is never quiet. rear_quiet=0: as before.
+		 */
+		bool quiet = rear_mode && rear_quiet != 0 && looked - last_active > 2000000;
 
-		/* the interrupt line is low while a report waits; look anyway every 80 ms in case it is missed */
+		/* the interrupt line is low while a report waits; look anyway every 80 ms (quiet: every second) in case it is missed */
 		if (!gpio_get(PIN_INT)) {
 			idle = 0;
+			last_active = looked;
 			if (!chip_look()) {
 				break;
 			}
@@ -1589,10 +1600,16 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				hakios_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (++idle >= idle_looks) {
+		} else if (quiet ? looked - last_forced >= 1000000 : ++idle >= idle_looks) {
+			uint32_t had = seen.reports;
+
 			idle = 0;
+			last_forced = looked;
 			if (!chip_look()) {
 				break;
+			}
+			if (seen.reports != had) {
+				last_active = looked;   /* (a report the line did not show: fast again) */
 			}
 			reads++;
 			reading += micros_now() - looked;
@@ -1619,7 +1636,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 				    rear_seen.moves);
 			}
 		}
-		sleep_us(poll_us);
+		sleep_us(quiet ? poll_us * 3 : poll_us);
 	}
 	thread_terminate(current_thread());     /* (the run's end has the chip) */
 }
