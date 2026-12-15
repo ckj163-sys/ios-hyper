@@ -8000,3 +8000,45 @@ index 00000000..388f04ac
 +    }
 +    assert!(failed.is_empty(), "failed: {failed:#?}");
 +}
+diff --git a/crates/metal2vulkan/src/device/driver_facts.rs b/crates/metal2vulkan/src/device/driver_facts.rs
+index 87531f0b..1fbc6c81 100644
+--- a/crates/metal2vulkan/src/device/driver_facts.rs
++++ b/crates/metal2vulkan/src/device/driver_facts.rs
+@@ -584,6 +584,9 @@ pub(crate) const DEVIATIONS: &[Measured<DriverDeviation>] = &[
+     },
+ ];
+ 
++/// Qualcomm's `vendorID` (Adreno, under Turnip and Qualcomm's own driver).
++const QUALCOMM_VENDOR_ID: u32 = 0x5143;
++
+ /// NVIDIA's `vendorID`.
+ const NVIDIA_VENDOR_ID: u32 = 0x10de;
+ 
+@@ -1787,6 +1790,13 @@ const DYNAMIC_RESTART_WARNING: DriverDiagnostic = DriverDiagnostic {
+ /// row, ANV, Mesa 26.2.4, on the Iris Xe (RPL-P). Not listed: NVIDIA's 615.71.09, whose RTX 3080
+ /// left a third answer; RADV on the RX 7900 XTX, clean at dd718a7905 at Mesa 26.0.8 but not
+ /// measured since; and every GPU not measured, which store with `STORE`.
++/// Turnip (`MESA_TURNIP`, Mesa 85fda3b, 26.2.0-devel) on Qualcomm's Adreno by construction, read in its source
++/// (ios-hyper, 2026-12-15): a pass renders either straight into the attachment's memory (sysmem),
++/// where every texel is the pass's own and `DONT_CARE` changes nothing (the stored answer), or into
++/// the tile memory (GMEM), whose resolve to the attachment's memory `tu_pass.cc` makes only for
++/// `STORE` (`att->store`), so a `DONT_CARE` attachment's memory keeps its texel from before the pass
++/// (the earlier answer); the choice is the whole render pass instance's, and neither path writes a
++/// third value.
+ ///
+ /// `PointerImportsFollowTheirAddress`: ANV, Mesa 26.2.4 on the Iris Xe of RPL-P under Linux 7.2.9's
+ /// i915, measured with a probe outside the runtime (2026-10-17): a page of a `memfd` filled with
+@@ -2090,6 +2100,13 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
+         DriverId::INTEL_OPEN_SOURCE_MESA,
+         (INTEL_VENDOR_ID, INTEL_IRIS_XE_RPL_P),
+     ),
++    // (ios-hyper: read in Turnip's source, Mesa 85fda3b; the module docs, `DontCareStoreIsOneOfMetals`)
++    Measured {
++        fact: DriverFact::DontCareStoreIsOneOfMetals,
++        driver: DriverId::MESA_TURNIP,
++        vendor: Some(QUALCOMM_VENDOR_ID),
++        device: None,
++    },
+     mesa_on(
+         DriverFact::ColorBlockDecodeIsMetals,
+         DriverId::MESA_RADV,
