@@ -11,8 +11,8 @@ phones and many other open projects: [NOTICE.md](NOTICE.md) credits them all.
 **Nothing of Apple's, Xiaomi's or Qualcomm's is in this repository.** You build everything on your own computer from
 files you have: Apple's iOS download (IPSW) and your own phone's firmware, which a script copies off the phone.
 
-> This is an experimental, unofficial project. It needs an unlocked bootloader and root. You can always go back to plain
-> HyperOS (see the guide), but you use it at your own risk.
+> This is an experimental, unofficial project. It needs an unlocked bootloader and root. You can always go back to
+> HyperOS as both operating systems co-exist on the device (see the guide), use it at your own risk.
 
 > **HyperOS 4 is untested.** Everything here was built and tested on HyperOS 3 (OS3.0.3xx). If you are unable to
 > install it on your HyperOS 4 device, please
