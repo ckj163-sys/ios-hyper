@@ -107,7 +107,16 @@ It asks how much storage iOS gets: **64, 128 or 256 GB** (taken from HyperOS's f
 phone, makes Android's reserved storage area with it (a "DSU", Android's own Dynamic System Update) and switches that
 area off for Android, so HyperOS starts as before. This takes a while (it writes the whole area).
 
+Near the end the phone may restart by itself: that is normal. Leave it connected; if the boot menu shows, choose
+**HyperOS**. The script waits for HyperOS (up to 15 minutes) and then finishes by itself. If the script was stopped
+before it said "done", run this once the phone is back in HyperOS:
+
+```sh
+tools/ios-hyper/phone/install-system.sh --finish
+```
+
 - Undo: `adb shell su -c 'gsi_tool wipe'` (this deletes iOS and its data).
+- A newer iOS system later: section 9 puts it on the phone and keeps your apps, photos and settings.
 - This step is new: if anything goes wrong, please report it.
 
 ## 6. Put the boot menu and iOS on slot B
@@ -157,7 +166,7 @@ button while the cable is in shows this dark screen first; press **Power** once 
   and (2) a key file to unlock downloaded apps. For (2), on your own Apple-silicon Mac: build unfairplay there as its README says
   (https://github.com/DrWhax/unfairplay), run `sudo ./unfairplay export-enrollment --output enrollment.snapshot`, copy the
   file to your build computer and build again with `ENROLLMENT_SNAPSHOT=/path/to/enrollment.snapshot` in
-  `ios-hyper.conf` (`STEP=system ./ios-hyper-build.sh`). The file is personal: never share it, nor an image built with it.
+  `ios-hyper.conf` (`STEP=system ./ios-hyper-build.sh`) and put the new system on the phone as in section 9. The file is personal: never share it, nor an image built with it.
 - **App Store region:** the build uses the United States store. Another country: `STORE_COUNTRY=<number>` in
   `ios-hyper.conf` (Apple's storefront number of your Apple ID's country).
 - **Your own wallpaper:** `WALLPAPER_IMAGE=/path/to/picture.png` in `ios-hyper.conf`; or one of Apple's colour stripes:
@@ -165,23 +174,57 @@ button while the cable is in shows this dark screen first; press **Power** once 
 - **Languages:** iOS comes in English and Chinese (Simplified, Traditional and Hong Kong, with the Chinese keyboards);
   choose in Settings > General > Language & Region. For other languages put their codes in `ios-hyper.conf`, for example
   `LANGUAGES="en zh ja ko"`, or `LANGUAGES=all` for every language (about 3 GB more). Then build the system again
-  (`STEP=system ./ios-hyper-build.sh`) and put it on the phone again: `adb shell su -c 'gsi_tool wipe'` (this deletes
-  iOS and its data), then step 5.
+  (`STEP=system ./ios-hyper-build.sh`) and put it on the phone as in section 9: your apps, photos and settings stay.
 - **Tweaks:** Sileo is installed; tweaks for iOS 27 (rootless, arm64e) work.
 - **From HyperOS straight to iOS:** `su -c sh /data/adb/ios-hyper/restart-to-ios.sh` (in a terminal app on the phone, or
   through adb) restarts into iOS once, without the menu.
 
-## 9. HyperOS updates
+## 9. Updating iOS without erasing it
+
+When you build a newer iOS system (a new version of this project, more languages, another wallpaper), you can put it
+on the phone and keep everything you have in iOS: apps, photos, messages, settings. Only iOS's system is replaced;
+iOS's data is not touched. As before any change, back up what matters.
+
+Phone in HyperOS, connected as in step 3. First a check, which changes nothing:
+
+```sh
+tools/ios-hyper/phone/update-system.py build/ios-hyper/out/system27.apfs
+```
+
+It looks at everything first: that the phone has iOS's storage area from step 5, where exactly iOS's system and iOS's
+data lie in it, and that the new system was built by this project and fits in the room before the data. Then it says
+what it would write, and writes nothing. If anything is not as expected, it stops and says why; nothing has been
+changed then.
+
+If the check ends with "dry run: nothing was written", put the new system on the phone:
+
+```sh
+tools/ios-hyper/phone/update-system.py build/ios-hyper/out/system27.apfs --write
+```
+
+It copies the system to the phone, writes it, reads it back to compare, then deletes the copy. This takes a few
+minutes. Keep the phone in HyperOS until it says "done", then start iOS from the boot menu.
+
+- If the cable comes out while it writes, the phone finishes by itself. Connect it again and run the same command with
+  `--compare` instead of `--write`: it only reads, and says whether the phone has the new system now.
+- If the write stops half way, iOS does not start until you run `--write` again and it finishes. Your data stays as
+  it was.
+- A system bigger than the room before iOS's data (about 8.3 GB) cannot go in this way: the tool refuses it.
+- Never copy a system image onto the phone another way (for example with `dd` onto the files in `/data/gsi`): that
+  can destroy iOS's storage area and everything in it.
+- This is new: please report how it went.
+
+## 10. HyperOS updates
 
 A HyperOS system update writes into the other slot, and that is the menu's slot b. Updating with the menu installed has
-not been tried: before an update, go back to plain HyperOS (section 10, "the menu only"), update, then do steps 6 and 7 again.
+not been tried: before an update, go back to plain HyperOS (section 11, "the menu only"), update, then do steps 6 and 7 again.
 
 After an update HyperOS usually runs from **slot b** (`adb shell getprop ro.boot.slot_suffix` prints `_b`), and the setup
 in step 6 needs it in slot a: it stops and changes nothing. Making the menu go into whichever slot HyperOS is not using is
 planned; until then, a phone whose HyperOS runs from slot b cannot take the menu yet. This is about the slot, not about the
 HyperOS version.
 
-## 10. Back to plain HyperOS
+## 11. Back to plain HyperOS
 
 - **The menu only:** `adb shell su -c 'touch /data/adb/ios-hyper.off'`, then in fastboot (**Power + Volume Down**):
   `fastboot set_active a`. The phone starts HyperOS directly; slot b is left alone.

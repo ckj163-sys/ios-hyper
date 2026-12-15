@@ -93,6 +93,9 @@ outdated qupclocks_test || { python3 "$HERE/qupclocks_test.py" 2>&1 | tail -3 ||
 echo "== a phone's identity (tools/identity.py)"
 outdated identity_test || { python3 "$HERE/identity_test.py" 2>&1 | tail -3 || failed=1; }
 
+echo "== iOS's system put on the phone and updated in place (tools/ios-hyper/phone/install-system.sh, update-system.py)"
+outdated update_system_test || { python3 "$HERE/update_system_test.py" 2>&1 | tail -3 || failed=1; }
+
 echo "== the Darwin image tool's helpers (darwin/tools/mkimage26.py)"
 outdated darwin_tools_test || { python3 "$HERE/darwin_tools_test.py" 2>&1 | tail -3 || failed=1; }
 
