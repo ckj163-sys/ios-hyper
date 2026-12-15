@@ -212,7 +212,8 @@ minutes. Keep the phone in HyperOS until it says "done", then start iOS from the
 - A system bigger than the room before iOS's data (about 8.3 GB) cannot go in this way: the tool refuses it.
 - Never copy a system image onto the phone another way (for example with `dd` onto the files in `/data/gsi`): that
   can destroy iOS's storage area and everything in it.
-- This is new: please report how it went.
+- This is new. The check and `--compare` have run on a real phone; `--write` has not yet. Back up what matters
+  first, and please report how it went.
 
 ## 10. HyperOS updates
 
