@@ -14,6 +14,13 @@ files you have: Apple's iOS download (IPSW) and your own phone's firmware, which
 > This is an experimental, unofficial project. It needs an unlocked bootloader and root. You can always go back to plain
 > HyperOS (see the guide), but you use it at your own risk.
 
+> **HyperOS 4 is untested.** Everything here was built and tested on HyperOS 3 (OS3.0.3xx). People on HyperOS 4 report
+> that it does not work yet, and there is no HyperOS 4 phone here to try it on. If you have one, please
+> [open an issue](https://github.com/melvincarroz/ios-hyper/issues/new?template=bug.yml) with your exact HyperOS version
+> (Settings > About phone) and where it stops: an error from a script (its text), no boot menu, the menu but iOS never
+> starts, or straight back to HyperOS. Do not post the boot log publicly: it holds your phone's identity.
+> Already on HyperOS 3? Do not update yet: a system update rewrites slot b, where the boot menu lives.
+
 ## Start here
 
 **[The step-by-step guide](Documentation/ios-hyper-guide.md)**: what you need, how to build, how to install, how to undo.
