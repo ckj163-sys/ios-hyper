@@ -431,7 +431,9 @@ def plan_text(dsu, system_end, plan, image_blocks, image_sha):
 def run_on_phone(phone, mode, text, image=None):
     """the plan and the phone's half pushed, and run; the lines it said"""
     phone.pushed = True
-    phone.su('rm -rf %s; mkdir -p %s' % ((phone.p(WORK),) * 2))     # (no writer runs there: inspect() looked)
+    # (no writer runs there: inspect() looked.) Made by root, but handed to adb's own user (shell, 2000): adb push
+    # copies into it as that user, and a folder of root's refuses it ("remote couldn't create file", 12-15).
+    phone.su('rm -rf %s; mkdir -p %s; chown 2000:2000 %s 2>/dev/null' % ((phone.p(WORK),) * 3))
     if mode == 'write':
         free = phone.su('df %s | tail -1' % phone.p('/data')).split()
         if len(free) < 4 or not free[3].isdigit() or int(free[3]) * 1024 < os.path.getsize(image) + (1 << 30):
@@ -445,6 +447,9 @@ def run_on_phone(phone, mode, text, image=None):
     phone.push(PHONE_SCRIPT, WORK + '/update-system-phone.sh')
     if phone_sha(phone, WORK + '/plan') != hashlib.sha256(text.encode()).hexdigest():
         raise Refused('the plan did not come over whole')
+    with open(PHONE_SCRIPT, 'rb') as f:
+        if phone_sha(phone, WORK + '/update-system-phone.sh') != hashlib.sha256(f.read()).hexdigest():
+            raise Refused("the phone's half did not come over whole")
     script, plan = phone.p(WORK + '/update-system-phone.sh'), phone.p(WORK + '/plan')
     if mode != 'write':
         out = phone.su('sh %s %s %s 2>&1' % (script, plan, mode))
